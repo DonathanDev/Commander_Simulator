@@ -41,7 +41,8 @@ class CardDefinition:
         return ManaCost.parse(self.mana_cost)
 
 class CardCatalog:
-    def __init__(self, definitions: tuple[CardDefinition, ...]):
+    def __init__(self, definitions: tuple[CardDefinition, ...], *, review_provider=None):
+        self._review_provider = review_provider
         self._by_id = {c.card_id: c for c in definitions}
         self._by_name = {c.name.casefold(): c for c in definitions}
         if len(self._by_id) != len(definitions) or len(self._by_name) != len(definitions):
@@ -52,6 +53,13 @@ class CardCatalog:
             return self._by_name[name.strip().casefold()]
         except KeyError:
             raise ValueError(f"Unknown card: {name}") from None
+
+    def review_context(self, names: tuple[str, ...], question: str = "") -> dict:
+        if self._review_provider is not None:
+            return self._review_provider(names, question)
+        return {"schema_version": 1, "status": "review_required",
+                "question": question, "coverage": self.audit(names),
+                "cards": [], "limitations": ["No ruling evidence cache attached."]}
 
     @classmethod
     def from_file(cls, path: Path) -> "CardCatalog":

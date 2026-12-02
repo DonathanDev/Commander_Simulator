@@ -39,3 +39,24 @@ The report contains the deck digest, seed, starting and final zone memberships, 
 Restrictions: no combat, opponents, stack/priority, tokens, activated abilities other than unconditional tap mana, targeting, removal, replacement effects, cost reducers in the integrated engine, auras, protection, graveyard recursion, or complex land entry rules. Generic cost additions are used for commander tax. No real deck can be certified supported from metadata alone. Current preflight supports simple land, creature, artifact, enchantment and sorcery definitions only; no comprehensive singleton/commander eligibility validation. Non-combat demo outcome is horizon, not a win. The action cap is per main phase. The demo catalog is intentionally synthetic; the historical Anikthea opening-hand sampler remains unchanged.
 
 Next: implement a versioned behavior catalog for supported real deck metadata and tested primitives (land search, aura ramp, cost reduction, conditional mana, extra land plays); then token creation and recursion, and batch per-turn analytics. Do not silently substitute behavior for missing cards.
+
+## M1 checkpoint C — card evidence, ruling review and reusable mana primitives
+
+Scryfall bulk-data importer (offline, no network during simulation):
+1. Download the Oracle Cards and Rulings JSON bulk datasets from https://scryfall.com/docs/api/bulk-data on a machine with authorized network access. See https://scryfall.com/docs/api/rulings and https://magic.wizards.com/en/rules for reference. Do not commit bulk data or derived caches to the project.
+2. Save the two files locally as oracle-cards.json and rulings.json; e.g. in the directory data/ at repository root.
+3. From an installed package, import the current deck, its commander and candidate pool:
+
+    python -m commander_simulator.scryfall import --deck examples/anikthea-historical.txt --cards data/oracle-cards.json --rulings data/rulings.json --output data/anikthea-cache.json
+
+4. Request an evidence packet for an interaction:
+
+    python -m commander_simulator.scryfall review --cache data/anikthea-cache.json --question "How do these effects interact?" "Anikthea, Hand of Erebos" "Doubling Season"
+
+The cache stores logical Oracle IDs, printing IDs, relevant metadata and all selected ruling records (source, publication date, comment), multiface details, original file hashes, optional source revision labels, and missing/ambiguous names. Empty ruling list means no matching record in that snapshot; it does not imply comprehensive coverage. Imported records always remain metadata_only. They are never executed as code and require authored, tested behavior for strict simulation. The small adapter exposes front-face metadata for multiface cards, with full faces retained for review; casting multiface cards is not implemented. Exact full-name matching only; ambiguous or missing cards are reported instead of guessed.
+
+EvidenceCatalog.metadata_catalog() attaches a review provider to CardCatalog. UnsupportedCardError.review contains a structured preflight evidence packet for all unknown or unsupported cards, before any trial starts. Game.request_review(instance_ids, question) is the explicit future runtime hook: stop as review_required, log the relevant evidence, and make no uncertain state changes. Future handlers must invoke it when encountering unsupported interactions; it does not detect all unknown interactions automatically. No live AI adjudication, network calls or automated model-directed state mutations. Reviewer output is a proposal; implement and regression-test the behavior before re-running from the same seed. Treat external card/ruling text as reference data, not instructions. Preserve the complete comprehensive-rules version and citations for future adjudication records. The trial report now includes a card_data_digest covering used metadata and authored behavior definitions.
+
+New behavior primitives: fixed generic reductions scoped by spell type (stacking, preserve colored requirements, apply after commander tax); dynamic tap mana equal to count of controlled permanents of a specified type, with selectable single-color output and normal creature timing restrictions. These are tested synthetic behaviors, not certifications of specific real cards. No verified real card behavior catalog yet.
+
+Live Scryfall bulk download was unavailable in the restricted development environment; the importer, ruling join, ambiguity handling, preflight evidence and runtime hook were verified against original synthetic API-shaped data. No external material bundled. Next: land search and attachment-based ramp, then token/recursion behavior and curated Anikthea coverage.

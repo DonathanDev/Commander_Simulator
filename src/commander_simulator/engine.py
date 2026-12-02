@@ -5,12 +5,14 @@ effects, or arbitrary card rules. The explicit behavior set is deliberately
 small; metadata-only cards are not playable.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
+import hashlib
+import json
 from .behaviors import Behavior
 from .cards import CardCatalog, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
-from .mana import ManaSource, Payment, ZERO, plan_payment
+from .mana import ManaSource, Payment, ZERO, mana, plan_payment
 from .opening import opening, LandPolicy
 
 @dataclass(frozen=True)
@@ -19,6 +21,13 @@ class Action:
     instance_id: str
     payment: Payment | None = None
 
+class UnsupportedCardError(ValueError):
+    """Structured preflight failure; safe to hand to a separate reviewer."""
+    def __init__(self, names: tuple[str, ...], review: dict):
+        self.names = names
+        self.review = review
+        super().__init__("Unsupported in strict turn engine: " + ", ".join(names))
+
 class Game:
     def __init__(self, deck: Deck, catalog: CardCatalog,
                  behaviors: dict[str, Behavior], seed: int,
@@ -26,11 +35,22 @@ class Game:
                  policy: LandPolicy = LandPolicy()):
         deck.validate()
         names = deck.main + deck.commanders
-        definitions = {name: catalog.resolve(name) for name in set(names)}
+        definitions = {}
+        unsupported = []
+        for name in sorted(set(names)):
+            try:
+                definition = catalog.resolve(name)
+                definitions[name] = definition
+            except ValueError:
+                unsupported.append(name)
+                continue
+            if definition.coverage != Coverage.SUPPORTED or definition.card_id not in behaviors:
+                unsupported.append(name)
+        if unsupported:
+            raise UnsupportedCardError(tuple(unsupported), catalog.review_context(
+                tuple(unsupported), "Which card behaviors must be implemented or reviewed before simulation?"))
         identity = set(definitions[deck.commanders[0]].color_identity)
         for definition in definitions.values():
-            if definition.coverage != Coverage.SUPPORTED or definition.card_id not in behaviors:
-                raise ValueError(f"Unsupported in strict turn engine: {definition.name}")
             if not set(definition.color_identity) <= identity:
                 raise ValueError(f"Outside commander color identity: {definition.name}")
             types = set(definition.types)
@@ -38,7 +58,7 @@ class Game:
             if not definition.is_land and "Sorcery" not in types and b.draw_on_resolve:
                 raise ValueError(f"Unsupported permanent resolution draw: {definition.name}")
             if definition.is_land:
-                if types != {"Land"} or not b.mana_options or b.draw_on_resolve:
+                if types != {"Land"} or not (b.mana_options or b.mana_count_type) or b.draw_on_resolve:
                     raise ValueError(f"Unsupported land behavior: {definition.name}")
             else:
                 definition.fixed_cost()
@@ -46,7 +66,8 @@ class Game:
                         or types == {"Sorcery"}):
                     raise ValueError(f"Unsupported spell type: {definition.name}")
                 if types == {"Sorcery"} and (b.mana_options or b.enters_tapped or b.haste
-                        or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type):
+                        or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
+                        or b.mana_count_type or b.reduce_type):
                     raise ValueError(f"Unsupported sorcery behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -74,6 +95,12 @@ class Game:
         commander_id = zones[Zone.COMMAND][0]
         self.state = GameState(cards, zones, commander_id)
         self.behaviors = dict(behaviors)
+        self.catalog = catalog
+        data = [
+            (asdict(d), asdict(behaviors[d.card_id]))
+            for d in sorted(definitions.values(), key=lambda value: value.card_id)]
+        self.card_data_digest = hashlib.sha256(
+            json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.seed = seed
         self.deck_digest = deck.digest()
         self.initial_zones = {z.value: list(ids) for z, ids in zones.items()}
@@ -86,6 +113,20 @@ class Game:
     def emit(self, kind: str, **payload):
         self.events.append({"sequence": len(self.events), "turn": self.state.turn,
                             "phase": self.state.phase.value, "kind": kind, **payload})
+
+    def request_review(self, instance_ids: tuple[str, ...], question: str) -> dict:
+        """Stop a trial on a newly encountered unsupported interaction.
+        
+        Future handlers should call this before making an uncertain state change.
+        No response from a model is executed automatically.
+        """
+        if self.state.outcome:
+            raise ValueError("Cannot request review in a finished trial")
+        names = tuple(dict.fromkeys(self.state.definition(i).name for i in instance_ids))
+        evidence = self.catalog.review_context(names, question)
+        self.state.outcome = "review_required"
+        self.emit("review_required", instance_ids=list(instance_ids), evidence=evidence)
+        return evidence
 
     def behavior(self, instance_id: str) -> Behavior:
         return self.behaviors[self.state.definition(instance_id).card_id]
@@ -113,12 +154,21 @@ class Game:
 
     def sources(self) -> tuple[ManaSource, ...]:
         s = self.state
-        return tuple(ManaSource(
-            i, self.behavior(i).mana_options, tapped=s.permanents[i].tapped,
-            creature="Creature" in s.definition(i).types,
-            summoning_sick=s.permanents[i].entered_turn == s.turn,
-            haste=self.behavior(i).haste)
-            for i in s.zones[Zone.BATTLEFIELD] if self.behavior(i).mana_options)
+        battlefield = s.zones[Zone.BATTLEFIELD]
+        sources = []
+        for i in battlefield:
+            b = self.behavior(i)
+            options = b.mana_options
+            if b.mana_count_type:
+                count = sum(b.mana_count_type in s.definition(j).types for j in battlefield)
+                options = tuple(mana(*([symbol] * count)) for symbol in b.mana_count_colors) if count else ()
+            if options:
+                sources.append(ManaSource(
+                    i, options, tapped=s.permanents[i].tapped,
+                    creature="Creature" in s.definition(i).types,
+                    summoning_sick=s.permanents[i].entered_turn == s.turn,
+                    haste=b.haste))
+        return tuple(sources)
 
     def legal_actions(self) -> tuple[Action, ...]:
         s = self.state
@@ -137,6 +187,10 @@ class Game:
                 if i != s.commander_id:
                     continue
                 cost = cost.add_generic(2 * s.commander_casts)
+            reduction = sum(self.behavior(j).reduce_generic
+                            for j in s.zones[Zone.BATTLEFIELD]
+                            if self.behavior(j).reduce_type in d.types)
+            cost = cost.reduce_generic(reduction)
             payment = plan_payment(cost, sources, s.mana_pool)
             if payment is not None:
                 actions.append(Action("cast", i, payment))
@@ -286,6 +340,7 @@ class Game:
         self.emit("finished", outcome=s.outcome)
         return {"schema_version": 1, "checkpoint": "M1-turn-engine",
                 "seed": self.seed, "deck_digest": self.deck_digest,
+                "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
                 "initial_zones": self.initial_zones,
                 "card_instances": {i: {"name": c.definition.name,

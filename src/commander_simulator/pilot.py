@@ -12,7 +12,7 @@ class DevelopmentPilot:
                 return 100 if not b.enters_tapped else 90
             if b.draw_on_cast_type or b.draw_on_enter_type:
                 return 80
-            if b.mana_options:
+            if b.mana_options or b.mana_count_type or b.reduce_type:
                 return 70
             if b.draw_on_resolve or b.draw_on_self_enter:
                 return 60

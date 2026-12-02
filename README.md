@@ -18,3 +18,5 @@ commander-sim examples/anikthea-historical.txt --lands examples/anikthea-lands.t
 ```
 
 M1 now adds card metadata, fixed colored-mana payment planning, a bounded solo turn engine and a synthetic eight-turn replay. Run the demo with python -m commander_simulator.demo --seed 42 --turns 8. The turn engine accepts only explicitly supported definitions. Real-card behaviors, combat, pressure and sideboard comparisons through turn 8 are not yet available. No claim of actual win rates or comprehensive card rules coverage.
+
+Card evidence: the offline Scryfall bulk-data adapter imports card metadata and card-specific rulings for a deck and its candidates. See the M1 checkpoint C in docs/DEVELOPMENT.md for commands, review behavior and limitations. Imported cards remain metadata-only until their behaviors are explicitly implemented and tested.
