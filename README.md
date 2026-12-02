@@ -30,3 +30,8 @@ M1 checkpoint F adds effective creature characteristics, additive anthems, +1/+1
 
 
 M1 checkpoint G adds qualified library-to-battlefield land searches with deterministic shuffling, intrinsic basic-land-type mana, attached-land ramp bonuses, chosen-color land Auras, additional land plays, and effects that add all basic land types. Run `python -m commander_simulator.demo --seed 42 --turns 8 --ramp --combat` for the new synthetic ramp fixture. Replay schema v5 records search/shuffle events, Aura attachment targets and object versions, and land play allowance. The default synthetic fixture remains the same, and full real-card deck support is still pending.
+
+
+## M0.5 — shared knowledge database
+
+The local SQLite reference layer now imports Scryfall Oracle cards, card rulings and the Wizards Comprehensive Rules from JSON/JSONL and text source files. It supports exact identity, numbered rules, glossary, full-text search and versioned evidence packets. Both Python and Godot may consume it independently. See [build commands, schema and actual-data validation](docs/KNOWLEDGE.md). The reference database and source files are not committed. All imported cards remain metadata-only until explicit supported behaviors are implemented.
