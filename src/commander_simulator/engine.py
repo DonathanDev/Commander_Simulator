@@ -3,13 +3,14 @@ from collections import Counter
 from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
-from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS
+import random
+from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec
 from .events import RulesEvent, StackItem
 from .characteristics import battlefield_characteristics
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
-from .mana import ManaSource, Payment, ZERO, mana, plan_payment
+from .mana import ManaSource, Payment, ZERO, SYMBOLS, mana, plan_payment
 from .opening import opening, LandPolicy
 
 @dataclass(frozen=True)
@@ -17,6 +18,8 @@ class Action:
     kind: str
     instance_id: str
     payment: Payment | None = None
+    target_id: str | None = None
+    chosen_color: str | None = None
 
 class UnsupportedCardError(ValueError):
     """Structured preflight failure; safe to hand to a separate reviewer."""
@@ -59,10 +62,13 @@ class Game:
                 raise ValueError(f"Outside commander color identity: {definition.name}")
             types = set(definition.types)
             b = behaviors[definition.card_id]
+            if b.land_aura is not None and (types != {"Enchantment"} or "Aura" not in definition.subtypes
+                    or b.mana_options or b.mana_count_type or b.enters_tapped or b.all_basic_land_types):
+                raise ValueError(f"Unsupported land Aura behavior: {definition.name}")
             if not definition.is_land and "Sorcery" not in types and (b.draw_on_resolve or b.resolve_effects):
                 raise ValueError(f"Unsupported permanent resolution draw: {definition.name}")
             if definition.is_land:
-                if types != {"Land"} or not (b.mana_options or b.mana_count_type) or b.draw_on_resolve or b.resolve_effects:
+                if types != {"Land"} or not (b.mana_options or b.mana_count_type or set(definition.subtypes) & set(BASIC_LAND_TYPES)) or b.draw_on_resolve or b.resolve_effects:
                     raise ValueError(f"Unsupported land behavior: {definition.name}")
             else:
                 definition.fixed_cost()
@@ -72,7 +78,8 @@ class Game:
                 if types == {"Sorcery"} and (b.mana_options or b.enters_tapped or b.haste
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
-                        or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible):
+                        or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
+                        or b.extra_land_plays or b.all_basic_land_types or b.land_aura):
                     raise ValueError(f"Unsupported sorcery behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -107,6 +114,7 @@ class Game:
         self.card_data_digest = hashlib.sha256(
             json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.seed = seed
+        self._shuffle_rng = random.Random(f"library-shuffle:{seed}")
         self.deck_digest = deck.digest()
         self.initial_zones = {z.value: list(ids) for z, ids in zones.items()}
         self.events = []
@@ -186,17 +194,71 @@ class Game:
         self.emit("draw", instance_id=instance, name=s.definition(instance).name,
                   extra=extra, source_id=source)
 
+    def land_play_limit(self) -> int:
+        return 1 + sum(self.behavior(i).extra_land_plays for i in self.state.permanents)
+
+    def _all_basic_types_active(self) -> bool:
+        return any(self.behavior(i).all_basic_land_types for i in self.state.permanents)
+
+    def land_types(self, instance_id: str) -> frozenset[str]:
+        """Effective battlefield land subtypes; library metadata stays unchanged."""
+        s = self.state
+        d = s.definition(instance_id)
+        types = frozenset(d.subtypes)
+        if d.is_land and instance_id in s.permanents and self._all_basic_types_active():
+            return types | frozenset(BASIC_LAND_TYPES)
+        return types
+
+    def _aura_target_legal(self, spec: LandAuraSpec, target: str | None,
+                           version: int | None = None, *, all_types: bool | None = None) -> bool:
+        s = self.state
+        if target not in s.permanents or not s.definition(target).is_land:
+            return False
+        if version is not None and s.zone_versions[target] != version:
+            return False
+        if spec.land_subtype is None or spec.land_subtype in s.definition(target).subtypes:
+            return True
+        return spec.land_subtype in BASIC_LAND_TYPES and (
+            self._all_basic_types_active() if all_types is None else all_types)
+
+    def _attached_land_bonuses(self, all_types: bool) -> dict:
+        s = self.state
+        bonuses = {}
+        for i, p in s.permanents.items():
+            spec = self.behavior(i).land_aura
+            if spec is None or not self._aura_target_legal(
+                    spec, p.attached_to, p.attached_to_version, all_types=all_types):
+                continue
+            options = (mana(p.chosen_color),) if spec.choose_color and p.chosen_color else spec.bonus_options
+            if not options:
+                continue
+            bonuses.setdefault(p.attached_to, []).append(options)
+        return bonuses
+
     def sources(self) -> tuple[ManaSource, ...]:
         s = self.state
         battlefield = s.zones[Zone.BATTLEFIELD]
         sources = []
         stats = battlefield_characteristics(self)
+        all_types = self._all_basic_types_active()
+        bonuses = self._attached_land_bonuses(all_types)
         for i in battlefield:
             b = self.behavior(i)
             options = b.mana_options
             if b.mana_count_type:
                 count = sum(b.mana_count_type in s.definition(j).types for j in battlefield)
                 options = tuple(mana(*([symbol] * count)) for symbol in b.mana_count_colors) if count else ()
+            if s.definition(i).is_land:
+                # Adding a type grants an intrinsic tap ability, without
+                # removing previously authored abilities or original types.
+                types = BASIC_LAND_TYPES if all_types else s.definition(i).subtypes
+                options = tuple(sorted(set(options) | {
+                    mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5]) if t in types}))
+                # Each triggered mana bonus resolves with the same activation.
+                # Deduplicate as we go, not after expanding all combinations.
+                for choices in bonuses.get(i, ()):
+                    options = tuple(sorted({tuple(a + b for a, b in zip(base, bonus))
+                                            for base in options for bonus in choices}))
             if options:
                 sources.append(ManaSource(
                     i, options, tapped=s.permanents[i].tapped,
@@ -211,10 +273,13 @@ class Game:
             return ()
         actions = []
         sources = self.sources()
+        payments = {}
+        land_limit = self.land_play_limit()
+        all_types = self._all_basic_types_active()
         for i in s.zones[Zone.HAND] + s.zones[Zone.COMMAND]:
             d = s.definition(i)
             if d.is_land:
-                if s.lands_played == 0 and i in s.zones[Zone.HAND]:
+                if s.lands_played < land_limit and i in s.zones[Zone.HAND]:
                     actions.append(Action("land", i))
                 continue
             cost = d.fixed_cost()
@@ -226,9 +291,18 @@ class Game:
                             for j in s.zones[Zone.BATTLEFIELD]
                             if self.behavior(j).reduce_type in d.types)
             cost = cost.reduce_generic(reduction)
-            payment = plan_payment(cost, sources, s.mana_pool)
+            if cost not in payments:
+                payments[cost] = plan_payment(cost, sources, s.mana_pool)
+            payment = payments[cost]
             if payment is not None:
-                actions.append(Action("cast", i, payment))
+                aura = self.behavior(i).land_aura
+                if aura is None:
+                    actions.append(Action("cast", i, payment))
+                else:
+                    for target in s.zones[Zone.BATTLEFIELD]:
+                        if self._aura_target_legal(aura, target, all_types=all_types):
+                            colors = tuple(SYMBOLS[:5]) if aura.choose_color else (None,)
+                            actions.extend(Action("cast", i, payment, target, color) for color in colors)
         return tuple(actions)
 
     def _item(self, kind, source, subject, event=None, effect=None, ability_index=0):
@@ -354,6 +428,14 @@ class Game:
                     reasons[i] = "zero_toughness"
                 elif p.damage >= c.toughness and "indestructible" not in c.keywords:
                     reasons[i] = "lethal_damage"
+            all_types = self._all_basic_types_active()
+            for i, p in s.permanents.items():
+                aura = self.behavior(i).land_aura
+                if aura is not None and (
+                        not self._aura_target_legal(aura, p.attached_to, p.attached_to_version,
+                                                   all_types=all_types)
+                        or (aura.choose_color and p.chosen_color is None)):
+                    reasons[i] = "illegal_attachment"
             legendary = {}
             for i in s.zones[Zone.BATTLEFIELD]:
                 d = s.definition(i)
@@ -517,12 +599,13 @@ class Game:
         self._priority_boundary()
         self.resolve_stack()
 
-    def _enter(self, instance: str, source: Zone):
+    def _enter(self, instance: str, source: Zone, *, force_tapped: bool = False):
         s = self.state
         b = self.behavior(instance)
-        s.move(instance, source, Zone.BATTLEFIELD, tapped=b.enters_tapped)
+        tapped = force_tapped or b.enters_tapped
+        s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
-                  tapped=b.enters_tapped, is_token=False)
+                  tapped=tapped, is_token=False)
         self._queue_triggers(RulesEvent("enter", (instance,)))
 
     def _token_definition(self, spec: TokenSpec):
@@ -684,6 +767,35 @@ class Game:
         self.emit("populate", source_id=source, chosen_id=selected)
         self.create_copies(selected, 1, source)
 
+    def _search_land(self, spec: LandSearchSpec, maximum: int, source: str):
+        s = self.state
+        def matches(i):
+            d = s.definition(i)
+            return (d.is_land and (not spec.basic_only or "Basic" in d.supertypes)
+                    and (not spec.subtypes or bool(set(spec.subtypes) & set(d.subtypes))))
+        candidates = tuple(sorted((i for i in s.zones[Zone.LIBRARY] if matches(i)),
+                                  key=lambda i: (s.definition(i).name, i)))
+        choose = getattr(self._pilot, "choose_search_lands", None)
+        selected = tuple(choose(self, candidates, maximum)) if choose else candidates[:maximum]
+        if len(selected) > maximum or len(set(selected)) != len(selected) or any(i not in candidates for i in selected):
+            raise ValueError("Invalid land search choice")
+        for i in selected:
+            d = s.definition(i)
+            if d.layout != "normal" or set(d.types) != {"Land"}:
+                self.request_review((source, i), "Unsupported searched land entry")
+                return
+        self.emit("search_land", source_id=source, selected_ids=list(selected), maximum=maximum,
+                  basic_only=spec.basic_only, subtypes=list(spec.subtypes), enters_tapped=spec.enters_tapped)
+        for i in selected:
+            tapped = spec.enters_tapped or self.behavior(i).enters_tapped
+            s.move(i, Zone.LIBRARY, Zone.BATTLEFIELD, tapped=tapped)
+            self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=tapped, is_token=False)
+        if selected:
+            self._queue_triggers(RulesEvent("enter", selected), defer=True)
+        # Even a qualified search that finds nothing must shuffle.
+        self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
+        self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
+
     def _resolve_effect(self, effect: EffectSpec, source: str, item: StackItem):
         s = self.state
         if effect.effect == "draw":
@@ -691,6 +803,8 @@ class Game:
                 self.draw(extra=True, source=source)
                 if s.outcome:
                     break
+        elif effect.effect == "search_land":
+            self._search_land(effect.land_search, effect.amount, source)
         elif effect.effect == "gain_life":
             s.life += effect.amount
             self.emit("gain_life", source_id=source, amount=effect.amount)
@@ -770,6 +884,24 @@ class Game:
                     return
             s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
             self.emit("resolve", instance_id=i, destination="graveyard")
+        elif b.land_aura is not None:
+            if not self._aura_target_legal(b.land_aura, item.target_id, item.target_version):
+                s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
+                self.emit("aura_fizzled", instance_id=i, target_id=item.target_id)
+                return
+            color = item.chosen_color
+            if b.land_aura.choose_color:
+                choose = getattr(self._pilot, "choose_aura_color", None)
+                color = choose(self, i, item.target_id, color) if choose else color
+                if color not in tuple(SYMBOLS[:5]):
+                    raise ValueError("Illegal Aura entry color")
+            s.move(i, Zone.RESOLVING, Zone.BATTLEFIELD, tapped=b.enters_tapped,
+                   attached_to=item.target_id, attached_to_version=item.target_version, chosen_color=color)
+            self.emit("attach", instance_id=i, target_id=item.target_id,
+                      target_version=item.target_version, chosen_color=color)
+            self.emit("enter", instance_id=i, name=d.name, tapped=b.enters_tapped, is_token=False)
+            self.emit("resolve", instance_id=i, destination="battlefield")
+            self._queue_triggers(RulesEvent("enter", (i,)))
         else:
             # Record the spell resolution before its newly discovered ETB
             # triggers are placed on the stack.
@@ -811,7 +943,7 @@ class Game:
         s = self.state
         i = action.instance_id
         d = s.definition(i)
-        if d.layout != "normal" or "Aura" in d.subtypes:
+        if d.layout != "normal" or ("Aura" in d.subtypes and self.behavior(i).land_aura is None):
             self.request_review((i,), "Unsupported card layout or Aura targeting")
             return
         self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason)
@@ -833,8 +965,15 @@ class Game:
             s.spells_cast += 1
             if source == Zone.COMMAND:
                 s.commander_casts += 1
-            self.emit("cast", instance_id=i, name=d.name, origin=source.value)
+            self.emit("cast", instance_id=i, name=d.name, origin=source.value,
+                      target_id=action.target_id)
             item = self._item("spell", i, i)
+            if action.target_id is not None:
+                item = replace(item, target_id=action.target_id,
+                               target_version=s.zone_versions[action.target_id],
+                               chosen_color=action.chosen_color)
+                self.emit("spell_target", item_id=item.item_id, target_id=item.target_id,
+                          target_version=item.target_version)
             self.stack.append(item)
             self.emit("stack_push", item_id=item.item_id, stack_kind="spell", source_id=i)
             self._queue_triggers(RulesEvent("cast", (i,)))
@@ -848,6 +987,7 @@ class Game:
                 "hand_size": len(s.zones[Zone.HAND]),
                 "library_size": len(s.zones[Zone.LIBRARY]),
                 "lands": sum(d.is_land for d in definitions),
+                "lands_played": s.lands_played, "land_play_limit": self.land_play_limit(),
                 "permanents": len(definitions),
                 "enchantments": sum("Enchantment" in d.types for d in definitions),
                 "creatures": sum("Creature" in d.types for d in definitions),
@@ -929,7 +1069,7 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 4, "checkpoint": "M1-combat-sba",
+        return {"schema_version": 5, "checkpoint": "M1-land-ramp",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

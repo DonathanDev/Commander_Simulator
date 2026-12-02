@@ -20,3 +20,4 @@ class StackItem:
     ability_index: int = 0
     target_id: str | None = None
     target_version: int | None = None
+    chosen_color: str | None = None

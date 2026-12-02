@@ -27,3 +27,6 @@ M1 checkpoint E adds ordered compound abilities, deferred trigger placement, mil
 
 
 M1 checkpoint F adds effective creature characteristics, additive anthems, +1/+1 and -1/-1 counters, supported state-based actions, and opt-in unblocked combat with attack and death triggers. Run `python -m commander_simulator.demo --seed 42 --turns 8 --combat` to measure damage and lifelink. Replay schema v4 includes per-turn/cumulative combat and commander damage, attacker counts and final permanent state. This is a goldfish metric, not an opponent model or win rate. The default noncombat benchmark is unchanged; the supported real-card catalog is still under development.
+
+
+M1 checkpoint G adds qualified library-to-battlefield land searches with deterministic shuffling, intrinsic basic-land-type mana, attached-land ramp bonuses, chosen-color land Auras, additional land plays, and effects that add all basic land types. Run `python -m commander_simulator.demo --seed 42 --turns 8 --ramp --combat` for the new synthetic ramp fixture. Replay schema v5 records search/shuffle events, Aura attachment targets and object versions, and land play allowance. The default synthetic fixture remains the same, and full real-card deck support is still pending.

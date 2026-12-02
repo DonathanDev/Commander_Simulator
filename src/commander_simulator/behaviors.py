@@ -23,6 +23,41 @@ class TokenSpec:
         elif self.power is not None or self.toughness is not None:
             raise ValueError("Noncreature token cannot have power/toughness")
 
+BASIC_LAND_TYPES = ("Plains", "Island", "Swamp", "Mountain", "Forest")
+
+@dataclass(frozen=True)
+class LandSearchSpec:
+    """Search the library for lands of the stated quality; always shuffle."""
+    basic_only: bool = False
+    subtypes: tuple[str, ...] = ()
+    enters_tapped: bool = False
+
+    def __post_init__(self):
+        if type(self.basic_only) is not bool or type(self.enters_tapped) is not bool:
+            raise ValueError("Invalid land search flags")
+        if (not isinstance(self.subtypes, tuple)
+                or any(not isinstance(t, str) or not t.strip() for t in self.subtypes)
+                or len(set(self.subtypes)) != len(self.subtypes)):
+            raise ValueError("Invalid land search subtype filters")
+
+@dataclass(frozen=True)
+class LandAuraSpec:
+    """Controlled-land Aura that adds mana when the enchanted land taps for mana."""
+    land_subtype: str | None = None
+    bonus_options: tuple[Vector, ...] = ()
+    choose_color: bool = False
+
+    def __post_init__(self):
+        if self.land_subtype is not None and (
+                not isinstance(self.land_subtype, str) or not self.land_subtype.strip()):
+            raise ValueError("Invalid enchant land subtype")
+        if type(self.choose_color) is not bool or not isinstance(self.bonus_options, tuple):
+            raise ValueError("Invalid land Aura bonus")
+        if self.choose_color == bool(self.bonus_options):
+            raise ValueError("Specify fixed/selectable bonus options OR a color chosen at entry")
+        if self.bonus_options:
+            ManaSource("validate-aura", self.bonus_options)
+
 TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand"})
 
 @dataclass(frozen=True)
@@ -30,16 +65,19 @@ class EffectSpec:
     effect: str
     amount: int = 1
     token: TokenSpec | None = None
+    land_search: LandSearchSpec | None = None
 
     def __post_init__(self):
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
-                               "copy_subject", "add_plus_counters", "add_minus_counters"):
+                               "copy_subject", "add_plus_counters", "add_minus_counters", "search_land"):
             raise ValueError("Unsupported effect")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
         if (self.effect == "create_token") != (self.token is not None):
             raise ValueError("Token template required only for create_token")
+        if (self.effect == "search_land") != isinstance(self.land_search, LandSearchSpec) or (self.effect != "search_land" and self.land_search is not None):
+            raise ValueError("Land search effect requires a search specification")
         if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject"} and self.amount != 1:
             raise ValueError("Single-object effect requires amount 1")
 
@@ -55,6 +93,7 @@ class TriggerSpec:
     then: tuple[EffectSpec, ...] = ()
     optional: bool = False
     once_each_turn: bool = False
+    land_search: LandSearchSpec | None = None
 
     def __post_init__(self):
         if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
@@ -64,7 +103,7 @@ class TriggerSpec:
             raise ValueError("Self-entry trigger cannot exclude itself")
         if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies"):
             raise ValueError("Unsupported trigger event")
-        EffectSpec(self.effect, self.amount, self.token)
+        EffectSpec(self.effect, self.amount, self.token, self.land_search)
         if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
             raise ValueError("Invalid compound effect")
         if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
@@ -76,7 +115,7 @@ class TriggerSpec:
             raise ValueError("Once-per-turn currently supported only for optional subject copy")
 
     def effects(self) -> tuple[EffectSpec, ...]:
-        return (EffectSpec(self.effect, self.amount, self.token),) + self.then
+        return (EffectSpec(self.effect, self.amount, self.token, self.land_search),) + self.then
 
 @dataclass(frozen=True)
 class Behavior:
@@ -100,8 +139,19 @@ class Behavior:
     indestructible: bool = False
     anthems: tuple[AnthemSpec, ...] = ()
     counter_multiplier: int = 1
+    extra_land_plays: int = 0
+    all_basic_land_types: bool = False
+    land_aura: LandAuraSpec | None = None
 
     def __post_init__(self):
+        if type(self.extra_land_plays) is not int or not 0 <= self.extra_land_plays <= 10:
+            raise ValueError("Invalid extra land play allowance")
+        if type(self.all_basic_land_types) is not bool:
+            raise ValueError("Invalid all-basic-land-types flag")
+        if self.land_aura is not None and not isinstance(self.land_aura, LandAuraSpec):
+            raise ValueError("Invalid land Aura specification")
+        if self.land_aura is not None and self.copyable:
+            raise ValueError("Aura copying is not supported")
         if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
                                               self.indestructible)):
             raise ValueError("Invalid keyword flag")
