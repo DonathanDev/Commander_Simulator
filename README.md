@@ -2,9 +2,9 @@
 
 A modular Python framework for deterministic Commander deck analysis.
 
-## Status — M0 foundation
+## Status — M1 in progress
 
-The current executable analyzes opening hands only. It imports a deck, separates the commander and candidate swaps, checks counts, and runs seeded multiplayer London mulligan experiments using an explicit land-name catalog.
+The original commander-sim executable analyzes opening hands. It imports a deck, separates the commander and candidate swaps, checks counts, and runs seeded multiplayer London mulligan experiments using an explicit land-name catalog.
 
 - [Shared product and game design specification](docs/GDD.md)
 - [Setup, commands and current limitations](docs/DEVELOPMENT.md)
@@ -17,4 +17,10 @@ python -m unittest discover -s tests -v
 commander-sim examples/anikthea-historical.txt --lands examples/anikthea-lands.txt --games 10000 --seed 42
 ```
 
-Next: card metadata, colored-mana solver, deterministic turn engine, trace/analytics, sideboard comparison at turn 8, and opponent pressure. No claim of actual win rates or comprehensive card rules coverage.
+M1 now adds card metadata, fixed colored-mana payment planning, a bounded solo turn engine and a synthetic eight-turn replay. Run the demo with python -m commander_simulator.demo --seed 42 --turns 8. The turn engine accepts only explicitly supported definitions. Real-card behaviors, combat, pressure and sideboard comparisons through turn 8 are not yet available. No claim of actual win rates or comprehensive card rules coverage.
+
+Card evidence: the offline Scryfall bulk-data adapter imports card metadata and card-specific rulings for a deck and its candidates. See the M1 checkpoint C in docs/DEVELOPMENT.md for commands, review behavior and limitations. Imported cards remain metadata-only until their behaviors are explicitly implemented and tested.
+
+M1 checkpoint D adds a solo auto-pass stack, ordered cast/entrance triggers, draw/life/token/populate primitives, and unconditional token multipliers applied before simultaneous entrance. A 2,048-token stress regression is included. Replay schema is now version 2 (token IDs, stack and cap diagnostics). These are curated mechanics only: general priority, state-based actions, arbitrary copy effects, combat, and real-card coverage remain incomplete.
+
+M1 checkpoint E adds ordered compound abilities, deferred trigger placement, mill/discard and graveyard targeting, modified black 3/3 Zombie enchantment copies with inherited behavior, optional once-per-turn subject copying, and token cessation. Replay schema v3 includes zone-object versions and ceased-token history. These are tested primitives; actual Anikthea attack triggers, complete state-based actions, combat and unsupported real cards remain gated.
