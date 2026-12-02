@@ -22,6 +22,26 @@ class TokenSpec:
         elif self.power is not None or self.toughness is not None:
             raise ValueError("Noncreature token cannot have power/toughness")
 
+TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand"})
+
+@dataclass(frozen=True)
+class EffectSpec:
+    effect: str
+    amount: int = 1
+    token: TokenSpec | None = None
+
+    def __post_init__(self):
+        if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
+                               "discard", "return_graveyard_hand", "exile_enchantment_copy",
+                               "copy_subject"):
+            raise ValueError("Unsupported effect")
+        if type(self.amount) is not int or not 1 <= self.amount <= 10:
+            raise ValueError("Invalid effect amount")
+        if (self.effect == "create_token") != (self.token is not None):
+            raise ValueError("Token template required only for create_token")
+        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject"} and self.amount != 1:
+            raise ValueError("Single-object effect requires amount 1")
+
 @dataclass(frozen=True)
 class TriggerSpec:
     event: str
@@ -31,22 +51,31 @@ class TriggerSpec:
     token: TokenSpec | None = None
     other_only: bool = False
     nontoken_only: bool = False
+    then: tuple[EffectSpec, ...] = ()
+    optional: bool = False
+    once_each_turn: bool = False
 
     def __post_init__(self):
-        if type(self.other_only) is not bool or type(self.nontoken_only) is not bool:
-            raise ValueError("Trigger filter flags must be boolean")
+        if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
+                                              self.optional, self.once_each_turn)):
+            raise ValueError("Trigger flags must be boolean")
         if self.event == "self_enter" and self.other_only:
             raise ValueError("Self-entry trigger cannot exclude itself")
         if self.event not in ("cast", "enter", "self_enter"):
             raise ValueError("Unsupported trigger event")
-        if self.effect not in ("draw", "gain_life", "create_token", "populate"):
-            raise ValueError("Unsupported trigger effect")
-        if type(self.amount) is not int or not 1 <= self.amount <= 10:
-            raise ValueError("Invalid trigger amount")
-        if (self.effect == "create_token") != (self.token is not None):
-            raise ValueError("Token template required only for create_token")
-        if self.effect == "populate" and self.amount != 1:
-            raise ValueError("Populate primitive creates one copy before replacements")
+        EffectSpec(self.effect, self.amount, self.token)
+        if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
+            raise ValueError("Invalid compound effect")
+        if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
+                          or any(e.effect in TARGETED_EFFECTS | {"copy_subject"} for e in self.then)):
+            raise ValueError("Targeted or subject-copy compound effects not implemented")
+        if self.effect == "copy_subject" and self.event not in ("enter", "self_enter"):
+            raise ValueError("Subject copy requires entrance event")
+        if self.once_each_turn and (not self.optional or self.effect != "copy_subject"):
+            raise ValueError("Once-per-turn currently supported only for optional subject copy")
+
+    def effects(self) -> tuple[EffectSpec, ...]:
+        return (EffectSpec(self.effect, self.amount, self.token),) + self.then
 
 @dataclass(frozen=True)
 class Behavior:
@@ -64,8 +93,13 @@ class Behavior:
     triggers: tuple[TriggerSpec, ...] = ()
     token_multiplier: int = 1
     copyable: bool = False
+    resolve_effects: tuple[EffectSpec, ...] = ()
 
     def __post_init__(self):
+        if (not isinstance(self.resolve_effects, tuple)
+                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject"}
+                       for e in self.resolve_effects)):
+            raise ValueError("Only untargeted resolution effects supported")
         if type(self.copyable) is not bool:
             raise ValueError("Copy safety flag must be boolean")
         if any(not isinstance(a, TriggerSpec) for a in self.triggers):

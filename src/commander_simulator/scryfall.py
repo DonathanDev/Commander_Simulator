@@ -20,6 +20,7 @@ from .deck import parse_deck
 CARD_TYPES = frozenset({"Artifact", "Battle", "Creature", "Enchantment", "Instant",
                         "Kindred", "Land", "Planeswalker", "Sorcery", "Tribal",
                         "Conspiracy", "Plane", "Phenomenon", "Scheme", "Vanguard", "Dungeon"})
+SUPERTYPES = frozenset({"Basic", "Legendary", "Ongoing", "Snow", "World"})
 
 def _digest(path: Path) -> str:
     with path.open("rb") as f:
@@ -50,6 +51,30 @@ class Ruling:
 
 def _types(line: str) -> tuple[str, ...]:
     return tuple(t for t in line.split(" — ", 1)[0].split() if t in CARD_TYPES)
+
+def _supertypes(line: str) -> tuple[str, ...]:
+    return tuple(t for t in line.split(" — ", 1)[0].split() if t in SUPERTYPES)
+
+def _subtypes(line: str) -> tuple[str, ...]:
+    suffix = line.partition(" — ")[2]
+    if not suffix:
+        return ()
+    if "Plane" in _types(line):
+        # A plane's subtype is its entire location, including spaces.
+        return (suffix,)
+    # Time Lord is a single creature subtype, unlike the adjoining
+    # words in an ordinary list such as Human Wizard.
+    words = suffix.split()
+    result = []
+    i = 0
+    while i < len(words):
+        if words[i:i+2] == ["Time", "Lord"]:
+            result.append("Time Lord")
+            i += 2
+        else:
+            result.append(words[i])
+            i += 1
+    return tuple(result)
 
 def _face(card: dict) -> dict:
     keys = ("name", "mana_cost", "type_line", "oracle_text",
@@ -145,13 +170,18 @@ class EvidenceCatalog:
             # front face for this deliberately limited metadata adapter.
             # All faces are available unmodified in the evidence cache.
             face = record["card_faces"][0] if record["card_faces"] else record
-            types = _types(face.get("type_line", ""))
+            type_line = face.get("type_line", "")
+            types = _types(type_line)
             if not types:
                 raise ValueError(f"Unsupported metadata type: {record['name']}")
             cards.append(CardDefinition(record["oracle_id"], record["name"],
                          face.get("mana_cost") or None, types,
                          tuple(record.get("color_identity", [])), (),
-                         self.cache["source_revision"], Coverage.METADATA_ONLY))
+                         self.cache["source_revision"], Coverage.METADATA_ONLY,
+                         colors=tuple(face.get("colors", [])),
+                         subtypes=_subtypes(type_line), supertypes=_supertypes(type_line),
+                         power=face.get("power"), toughness=face.get("toughness"),
+                         layout=record.get("layout", "normal")))
         return CardCatalog(tuple(cards), review_provider=self.review)
 
     def review(self, names: tuple[str, ...], question: str = "") -> dict:

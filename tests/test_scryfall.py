@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from commander_simulator.scryfall import build_cache, write_cache, EvidenceCatalog
-from commander_simulator.cards import Coverage
+from commander_simulator.cards import CardCatalog, Coverage
 from commander_simulator.deck import Deck
 from commander_simulator.engine import Game, UnsupportedCardError
 
@@ -59,6 +59,83 @@ class EvidenceTests(unittest.TestCase):
         definition = evidence.metadata_catalog().resolve("Twin Archive // Twin Hall")
         self.assertEqual(definition.coverage, Coverage.METADATA_ONLY)
         self.assertEqual(definition.fixed_cost().total, 2)
+
+    def test_normal_card_characteristics(self):
+        name = "Trial Enchanter"
+        self.rows.append({
+            "id": "print-d", "oracle_id": "oracle-d", "name": name,
+            "layout": "normal", "type_line": "Legendary Enchantment Creature — Human Wizard",
+            "mana_cost": "{1}{W}", "color_identity": ["W", "B"],
+            "colors": ["W"], "power": "*", "toughness": "1+*",
+        })
+        self.save()
+        cache = build_cache(self.cards, self.rulings, (name,))
+        definition = EvidenceCatalog(cache).metadata_catalog().resolve(name)
+        self.assertEqual(definition.types, ("Enchantment", "Creature"))
+        self.assertEqual(definition.supertypes, ("Legendary",))
+        self.assertEqual(definition.subtypes, ("Human", "Wizard"))
+        self.assertEqual(definition.colors, ("W",))
+        self.assertEqual(definition.color_identity, ("W", "B"))
+        self.assertEqual((definition.power, definition.toughness), ("*", "1+*"))
+        self.assertEqual(definition.layout, "normal")
+        self.assertEqual(definition.coverage, Coverage.METADATA_ONLY)
+
+    def test_front_face_characteristics_not_back_or_identity(self):
+        record = self.rows[1]
+        record["card_faces"][0].update(
+            type_line="Enchantment Creature — Time Lord Wizard", colors=["W"], power="2", toughness="3")
+        record["card_faces"][1].update(type_line="Artifact Creature — Construct", colors=["G"],
+                                       power="6", toughness="6")
+        self.save()
+        cache = build_cache(self.cards, self.rulings, (record["name"],))
+        evidence = EvidenceCatalog(cache)
+        definition = evidence.metadata_catalog().resolve(record["name"])
+        self.assertEqual(definition.types, ("Enchantment", "Creature"))
+        self.assertEqual(definition.subtypes, ("Time Lord", "Wizard"))
+        self.assertEqual(definition.colors, ("W",))
+        self.assertEqual(definition.color_identity, ("W", "G"))
+        self.assertEqual((definition.power, definition.toughness), ("2", "3"))
+        self.assertEqual(definition.layout, "transform")
+        self.assertEqual(evidence.review((record["name"],))["cards"][0]["card_faces"][1]["power"], "6")
+
+    def test_supertypes_and_plane_subtype(self):
+        self.rows[0]["type_line"] = "Basic Snow Land — Forest"
+        self.rows[0]["colors"] = []
+        self.rows.append({"id": "print-d", "oracle_id": "oracle-d", "name": "Trial Plane",
+                          "type_line": "Plane — Far Away", "layout": "planar"})
+        self.save()
+        cache = build_cache(self.cards, self.rulings, ("Trial Grove", "Trial Plane"))
+        catalog = EvidenceCatalog(cache).metadata_catalog()
+        land = catalog.resolve("Trial Grove")
+        self.assertEqual(land.supertypes, ("Basic", "Snow"))
+        self.assertEqual(land.subtypes, ("Forest",))
+        self.assertEqual(land.colors, ())
+        self.assertEqual((land.power, land.toughness), (None, None))
+        self.assertEqual(catalog.resolve("Trial Plane").subtypes, ("Far Away",))
+
+    def test_authored_metadata_optional_field_compatibility(self):
+        legacy = {
+            "card_id": "legacy", "name": "Legacy Fixture", "mana_cost": "{2}",
+            "types": ["Artifact"], "color_identity": [], "roles": [],
+            "source_revision": "fixture", "coverage": "metadata_only",
+        }
+        updated = {
+            **legacy, "card_id": "updated", "name": "Updated Fixture",
+            "types": ["Creature", "Artifact"], "colors": ["B"], "color_identity": ["B"],
+            "subtypes": ["Construct"], "supertypes": ["Legendary"],
+            "power": "3", "toughness": "*", "layout": "normal",
+        }
+        path = self.root / "authored.json"
+        path.write_text(json.dumps({"schema_version": 1, "cards": [legacy, updated]}),
+                        encoding="utf-8")
+        catalog = CardCatalog.from_file(path)
+        older = catalog.resolve("Legacy Fixture")
+        self.assertEqual((older.colors, older.subtypes, older.supertypes), ((), (), ()))
+        self.assertEqual((older.power, older.toughness, older.layout), (None, None, "normal"))
+        newer = catalog.resolve("Updated Fixture")
+        self.assertEqual((newer.colors, newer.subtypes, newer.supertypes),
+                         (("B",), ("Construct",), ("Legendary",)))
+        self.assertEqual((newer.power, newer.toughness, newer.layout), ("3", "*", "normal"))
 
     def test_empty_vs_missing(self):
         cache = build_cache(self.cards, self.rulings, ("Empty Record", "Absent"))

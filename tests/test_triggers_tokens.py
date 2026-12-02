@@ -215,12 +215,13 @@ class TriggerTokenTests(unittest.TestCase):
         self.assertEqual(g.state.outcome, "review_required")
         self.assertEqual(self.tokens(g), [])
 
-    def test_token_zone_movement_rejected_without_mutation(self):
+    def test_token_zone_movement_ceases_at_boundary(self):
         g = self.game(("Garden Ornament 0",))
         source = self.put(g, "Garden Ornament 0")
         i = g.create_tokens(SPIRIT, 1, source)[0]
-        with self.assertRaisesRegex(ValueError, "Token zone"):
-            g.state.move(i, Zone.BATTLEFIELD, Zone.GRAVEYARD)
+        g.move_card(i, Zone.BATTLEFIELD, Zone.GRAVEYARD)
+        self.assertIn(i, g.state.ceased_tokens)
+        self.assertNotIn(i, g.state.zones[Zone.GRAVEYARD])
         g.state.assert_invariants()
 
     def test_other_and_nontoken_filters(self):
@@ -259,7 +260,7 @@ class TriggerTokenTests(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a["outcome"], "horizon")
         self.assertGreater(a["snapshots"][-1]["tokens"], 0)
-        self.assertEqual(a["schema_version"], 2)
+        self.assertEqual(a["schema_version"], 3)
         self.assertEqual(a["pending_stack"], [])
 
     def test_invalid_behavior_definitions(self):

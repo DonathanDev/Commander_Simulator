@@ -54,6 +54,14 @@ class GameState:
     spells_cast: int = 0
     mana_spent: int = 0
     outcome: str | None = None
+    zone_versions: dict[str, int] = field(default_factory=dict)
+    ceased_tokens: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        # A card's stable instance ID is for replay; the version marks its
+        # current rules object and changes on each actual zone transition.
+        for instance_id in self.cards:
+            self.zone_versions.setdefault(instance_id, 0)
 
     def definition(self, instance_id: str) -> CardDefinition:
         return self.cards[instance_id].definition
@@ -65,30 +73,63 @@ class GameState:
             raise ValueError("Invalid token batch")
         for c in instances:
             self.cards[c.instance_id] = c
+            self.zone_versions[c.instance_id] = 0
             self.zones[Zone.BATTLEFIELD].append(c.instance_id)
             self.permanents[c.instance_id] = PermanentState(self.turn, tapped)
         self.assert_invariants()
 
     def move(self, instance_id: str, source: Zone, destination: Zone,
              *, tapped: bool = False) -> None:
-        if source == destination or instance_id not in self.zones[source]:
+        if (source not in self.zones or destination not in self.zones
+                or source == destination or instance_id not in self.zones[source]):
             raise ValueError("Invalid zone transition")
         if self.cards[instance_id].is_token:
-            raise ValueError("Token zone changes are not implemented")
+            if source != Zone.BATTLEFIELD:
+                raise ValueError("Token cannot change zones again after leaving the battlefield")
+            if destination not in (Zone.GRAVEYARD, Zone.EXILE, Zone.HAND, Zone.LIBRARY):
+                raise ValueError("Unsupported token zone destination")
         self.zones[source].remove(instance_id)
         if source == Zone.BATTLEFIELD:
             del self.permanents[instance_id]
         self.zones[destination].append(instance_id)
         if destination == Zone.BATTLEFIELD:
             self.permanents[instance_id] = PermanentState(self.turn, tapped)
+        self.zone_versions[instance_id] += 1
         self.assert_invariants()
+
+    def cease_tokens(self) -> tuple[str, ...]:
+        """Remove off-battlefield tokens at the state-based action boundary.
+
+        This is not another zone change. Keep immutable card records and the
+        final zone version available for replay and pending ability metadata.
+        """
+        ceased = []
+        for zone, instances in self.zones.items():
+            if zone == Zone.BATTLEFIELD:
+                continue
+            keep = []
+            for instance_id in instances:
+                if self.cards[instance_id].is_token:
+                    ceased.append(instance_id)
+                else:
+                    keep.append(instance_id)
+            instances[:] = keep
+        self.ceased_tokens.update(ceased)
+        self.assert_invariants()
+        return tuple(ceased)
 
     def assert_invariants(self) -> None:
         located = Counter(i for zone in self.zones.values() for i in zone)
-        if located != Counter(self.cards.keys()):
+        if any(i not in self.cards or not self.cards[i].is_token for i in self.ceased_tokens):
+            raise AssertionError("Only known token records may cease to exist")
+        if located != Counter(self.cards.keys() - self.ceased_tokens):
             raise AssertionError("Card conservation or duplicate zone membership violated")
-        if any(c.is_token and i not in self.permanents for i, c in self.cards.items()):
-            raise AssertionError("Token outside supported battlefield zone")
+        if self.zone_versions.keys() != self.cards.keys() or any(
+                type(v) is not int or v < 0 for v in self.zone_versions.values()):
+            raise AssertionError("Invalid zone version records")
+        if any(self.cards[i].is_token for zone in (Zone.COMMAND, Zone.RESOLVING)
+               for i in self.zones[zone]):
+            raise AssertionError("Token outside supported zones")
         if set(self.permanents) != set(self.zones[Zone.BATTLEFIELD]):
             raise AssertionError("Permanent state does not match battlefield")
         if self.commander_id not in self.cards:

@@ -20,6 +20,12 @@ class CardDefinition:
     roles: tuple[str, ...]
     source_revision: str
     coverage: Coverage
+    colors: tuple[str, ...] = ()
+    subtypes: tuple[str, ...] = ()
+    supertypes: tuple[str, ...] = ()
+    power: str | None = None
+    toughness: str | None = None
+    layout: str = "normal"
 
     def __post_init__(self):
         if not self.card_id.strip() or not self.name.strip() or not self.source_revision.strip():
@@ -30,6 +36,10 @@ class CardDefinition:
             raise ValueError("Color identity must contain WUBRG symbols")
         if len(set(self.color_identity)) != len(self.color_identity):
             raise ValueError("Repeated color identity symbol")
+        if any(c not in SYMBOLS[:5] or len(c) != 1 for c in self.colors):
+            raise ValueError("Card colors must contain WUBRG symbols")
+        if len(set(self.colors)) != len(self.colors):
+            raise ValueError("Repeated card color symbol")
 
     @property
     def is_land(self) -> bool:
@@ -70,7 +80,10 @@ class CardCatalog:
             card_id=c["card_id"], name=c["name"], mana_cost=c["mana_cost"],
             types=tuple(c["types"]), color_identity=tuple(c["color_identity"]),
             roles=tuple(c["roles"]), source_revision=c["source_revision"],
-            coverage=Coverage(c["coverage"])) for c in raw["cards"])
+            coverage=Coverage(c["coverage"]), colors=tuple(c.get("colors", [])),
+            subtypes=tuple(c.get("subtypes", [])), supertypes=tuple(c.get("supertypes", [])),
+            power=c.get("power"), toughness=c.get("toughness"),
+            layout=c.get("layout", "normal")) for c in raw["cards"])
         return cls(cards)
 
     def audit(self, names: tuple[str, ...]) -> dict[str, str]:

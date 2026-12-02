@@ -15,3 +15,8 @@ class StackItem:
     subject_id: str
     event: str | None = None
     effect: TriggerSpec | None = None
+    source_version: int = 0
+    subject_version: int = 0
+    ability_index: int = 0
+    target_id: str | None = None
+    target_version: int | None = None
