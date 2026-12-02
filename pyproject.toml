@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "commander-simulator"
+version = "0.1.0"
+description = "Deterministic Commander deck-testing laboratory"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+commander-sim = "commander_simulator.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
