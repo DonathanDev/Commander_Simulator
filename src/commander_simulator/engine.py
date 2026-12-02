@@ -1,10 +1,11 @@
-"""Deterministic solo turn engine; bounded stack, token and trigger coverage."""
+"""Deterministic solo turn engine with bounded triggers, tokens and unblocked combat."""
 from collections import Counter
 from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
 from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS
 from .events import RulesEvent, StackItem
+from .characteristics import battlefield_characteristics
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
@@ -29,7 +30,9 @@ class Game:
                  behaviors: dict[str, Behavior], seed: int,
                  *, fixed_order: tuple[str, ...] | None = None,
                  policy: LandPolicy = LandPolicy(),
-                 token_limit: int = 8192, stack_limit: int = 50000):
+                 token_limit: int = 8192, stack_limit: int = 50000, combat: bool = False):
+        if type(combat) is not bool:
+            raise ValueError("Combat option must be boolean")
         if type(token_limit) is not int or not 1 <= token_limit <= 50000:
             raise ValueError("Invalid token limit")
         if type(stack_limit) is not int or not 1 <= stack_limit <= 100000:
@@ -68,7 +71,8 @@ class Game:
                     raise ValueError(f"Unsupported spell type: {definition.name}")
                 if types == {"Sorcery"} and (b.mana_options or b.enters_tapped or b.haste
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
-                        or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1):
+                        or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
+                        or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible):
                     raise ValueError(f"Unsupported sorcery behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -107,6 +111,9 @@ class Game:
         self.initial_zones = {z.value: list(ids) for z, ids in zones.items()}
         self.events = []
         self.stack: list[StackItem] = []
+        self.combat_enabled = combat
+        self._combat_turn = -1
+        self._commander_pending: tuple[Zone, int] | None = None
         self._pending_triggers: list[StackItem] = []
         self._resolving = False
         self._current_item: StackItem | None = None
@@ -183,6 +190,7 @@ class Game:
         s = self.state
         battlefield = s.zones[Zone.BATTLEFIELD]
         sources = []
+        stats = battlefield_characteristics(self)
         for i in battlefield:
             b = self.behavior(i)
             options = b.mana_options
@@ -194,7 +202,7 @@ class Game:
                     i, options, tapped=s.permanents[i].tapped,
                     creature="Creature" in s.definition(i).types,
                     summoning_sick=s.permanents[i].entered_turn == s.turn,
-                    haste=b.haste))
+                    haste="haste" in stats[i].keywords if i in stats else b.haste))
         return tuple(sources)
 
     def legal_actions(self) -> tuple[Action, ...]:
@@ -237,7 +245,7 @@ class Game:
     def _once_key(self, item: StackItem):
         return self.state.turn, item.source_id, item.source_version, item.ability_index
 
-    def _queue_triggers(self, event: RulesEvent):
+    def _queue_triggers(self, event: RulesEvent, *, defer: bool = False):
         """Discover against event-time state, defer stack placement until boundary."""
         s = self.state
         if s.outcome:
@@ -253,7 +261,7 @@ class Game:
                     if ability.once_each_turn and (s.turn, i, s.zone_versions[i], ability_index) in self._once_used:
                         continue
                     matches = ability.event == event.kind or (
-                        ability.event == "self_enter" and event.kind == "enter" and i == subject)
+                        ability.event == "self_" + event.kind and i == subject)
                     if (matches and (ability.subject_type is None or ability.subject_type in types)
                             and not (ability.other_only and i == subject)
                             and not (ability.nontoken_only and s.cards[subject].is_token)):
@@ -261,15 +269,16 @@ class Game:
                             self._cap("stack_cap", limit=self.stack_limit, stage="discovery")
                             return
                         pending.append(self._item("trigger", i, subject, ability.event, ability, ability_index))
-        if not self._resolving:
+        if not self._resolving and not defer:
             self._priority_boundary()
 
     def _priority_boundary(self):
         """Perform supported state checks before collecting waiting triggers."""
         if self.state.outcome:
             return
-        for i in self.state.cease_tokens():
-            self.emit("token_ceased", instance_id=i)
+        self._state_based_actions()
+        if self.state.outcome:
+            return
         if self._draw_failed:
             self.state.outcome = "deck_out"
             self.emit("deck_out")
@@ -309,6 +318,204 @@ class Game:
             self.emit("trigger", item_id=item.item_id, source_id=item.source_id,
                       event=item.event, subject_id=item.subject_id,
                       effect=item.effect.effect, target_id=item.target_id)
+
+    def _move_to_graveyard_batch(self, victims: tuple[str, ...], reasons: dict[str, str]):
+        """Capture dies listeners before any of the simultaneous departures."""
+        s = self.state
+        creatures = tuple(i for i in victims if "Creature" in s.definition(i).types)
+        creature_ids = set(creatures)
+        if creatures:
+            self._queue_triggers(RulesEvent("dies", creatures), defer=True)
+        if s.outcome:
+            return
+        for i in victims:
+            s.move(i, Zone.BATTLEFIELD, Zone.GRAVEYARD)
+            self.emit("zone_move", instance_id=i, source="battlefield", destination="graveyard",
+                      zone_version=s.zone_versions[i], reason=reasons[i])
+            if i in creature_ids:
+                self.emit("dies", instance_id=i, reason=reasons[i])
+            if i == s.commander_id:
+                self._commander_pending = (Zone.GRAVEYARD, s.zone_versions[i])
+
+    def _state_based_actions(self):
+        """Restricted simultaneous SBA waves, with re-evaluation to a fixed point."""
+        s = self.state
+        while not s.outcome:
+            stats = battlefield_characteristics(self)
+            reasons = {}
+            for i, c in stats.items():
+                p = s.permanents[i]
+                if c.toughness is None:
+                    if self.combat_enabled or p.damage or p.plus_counters or p.minus_counters:
+                        self.request_review((i,), "Unknown or variable toughness requires an authored characteristic")
+                        return
+                    continue
+                if c.toughness <= 0:
+                    reasons[i] = "zero_toughness"
+                elif p.damage >= c.toughness and "indestructible" not in c.keywords:
+                    reasons[i] = "lethal_damage"
+            legendary = {}
+            for i in s.zones[Zone.BATTLEFIELD]:
+                d = s.definition(i)
+                if "Legendary" in d.supertypes:
+                    legendary.setdefault(d.name, []).append(i)
+            for group in legendary.values():
+                if len(group) < 2:
+                    continue
+                choose = getattr(self._pilot, "choose_legend", None)
+                keep = choose(self, tuple(group)) if choose else group[0]
+                if keep not in group:
+                    raise ValueError("Invalid legend choice")
+                for i in group:
+                    if i != keep:
+                        reasons.setdefault(i, "legend_rule")
+                self.emit("legend_choice", candidates=group, kept=keep)
+
+            cancel = [(i, min(p.plus_counters, p.minus_counters))
+                      for i, p in s.permanents.items() if p.plus_counters and p.minus_counters]
+            prior_commander = self._commander_pending
+            self._commander_pending = None
+            commander_move = False
+            if prior_commander:
+                zone, version = prior_commander
+                i = s.commander_id
+                if i in s.zones[zone] and s.zone_versions[i] == version:
+                    choose = getattr(self._pilot, "choose_commander_zone", None)
+                    accepted = choose(self, zone) if choose else True
+                    if type(accepted) is not bool:
+                        raise ValueError("Invalid commander zone choice")
+                    self.emit("commander_zone_choice", destination=zone.value, return_to_command=accepted)
+                    if accepted:
+                        commander_move = True
+            # Capture pre-event observers BEFORE counter cancellation or removal.
+            # All victims are chosen from the same initial battlefield.
+            if reasons:
+                self._move_to_graveyard_batch(tuple(reasons), reasons)
+                if s.outcome:
+                    return
+            for i, n in cancel:
+                if i in s.permanents:
+                    p = s.permanents[i]
+                    p.plus_counters -= n
+                    p.minus_counters -= n
+                    self.emit("counters_cancelled", instance_id=i, pairs=n)
+            if commander_move:
+                s.move(s.commander_id, prior_commander[0], Zone.COMMAND)
+                self.emit("commander_return", instance_id=s.commander_id, source=prior_commander[0].value)
+            ceased = s.cease_tokens()
+            for i in ceased:
+                self.emit("token_ceased", instance_id=i)
+            if not (reasons or cancel or prior_commander or ceased):
+                break
+
+    def add_counters(self, instance_id: str, *, plus: int = 0, minus: int = 0):
+        s = self.state
+        if s.outcome:
+            return
+        if instance_id not in s.permanents or any(type(n) is not int or n < 0 for n in (plus, minus)):
+            raise ValueError("Invalid counter placement")
+        if not (plus or minus):
+            return
+        for i in s.zones[Zone.BATTLEFIELD]:
+            factor = self.behavior(i).counter_multiplier
+            if factor != 1:
+                before = (plus, minus)
+                plus, minus = plus * factor, minus * factor
+                self.emit("replacement", event="add_counters", source_id=i,
+                          before=list(before), after=[plus, minus])
+            if max(plus, minus) > 1_000_000_000:
+                self._cap("counter_cap", limit=1_000_000_000)
+                return
+        p = s.permanents[instance_id]
+        if max(p.plus_counters + plus, p.minus_counters + minus) > 1_000_000_000:
+            self._cap("counter_cap", limit=1_000_000_000)
+            return
+        p.plus_counters += plus
+        p.minus_counters += minus
+        self.emit("add_counters", instance_id=instance_id, plus=plus, minus=minus)
+        if not self._resolving:
+            self._priority_boundary()
+
+    def mark_damage(self, instance_id: str, amount: int):
+        s = self.state
+        if s.outcome:
+            return
+        if (instance_id not in s.permanents or "Creature" not in s.definition(instance_id).types
+                or type(amount) is not int or amount <= 0):
+            raise ValueError("Invalid creature damage")
+        s.permanents[instance_id].damage += amount
+        self.emit("mark_damage", instance_id=instance_id, amount=amount)
+        if not self._resolving:
+            self._priority_boundary()
+
+    def legal_attackers(self) -> tuple[str, ...]:
+        s = self.state
+        if (not self.combat_enabled or s.outcome or s.phase != Phase.COMBAT or self.stack
+                or self._pending_triggers or self._resolving or self._combat_turn == s.turn):
+            return ()
+        stats = battlefield_characteristics(self)
+        return tuple(i for i, c in stats.items() if not s.permanents[i].tapped
+                     and (s.permanents[i].entered_turn < s.turn or "haste" in c.keywords))
+
+    def combat(self, attackers: tuple[str, ...], *, pilot=None):
+        """One unblocked goldfish combat phase. Damage is a metric, not a win."""
+        s = self.state
+        if (not self.combat_enabled or s.outcome or s.phase != Phase.COMBAT or self.stack
+                or self._pending_triggers or self._resolving or self._combat_turn == s.turn):
+            raise ValueError("Combat declaration not available")
+        self._pilot = pilot
+        self._priority_boundary()
+        if s.outcome:
+            return
+        if self.stack:
+            self.resolve_stack()
+            if s.outcome:
+                return
+        legal = self.legal_attackers()
+        if len(set(attackers)) != len(attackers) or any(i not in legal for i in attackers):
+            raise ValueError("Illegal attack declaration")
+        stats = battlefield_characteristics(self)
+        unknown = tuple(i for i in attackers if stats[i].power is None)
+        if unknown:
+            self.request_review(unknown, "Unknown creature power in combat")
+            return
+        self._combat_turn = s.turn
+        roster = tuple((i, s.zone_versions[i]) for i in attackers)
+        for i in attackers:
+            if "vigilance" not in stats[i].keywords:
+                s.permanents[i].tapped = True
+        s.attacks_declared += len(attackers)
+        self.emit("declare_attackers", instance_ids=list(attackers),
+                  tapped_ids=[i for i in attackers if s.permanents[i].tapped])
+        if attackers:
+            self._queue_triggers(RulesEvent("attack", attackers))
+            self.resolve_stack()
+        if s.outcome:
+            return
+        stats = battlefield_characteristics(self)
+        damage = []
+        for i, version in roster:
+            if i not in stats or s.zone_versions[i] != version:
+                continue
+            c = stats[i]
+            if c.power is None:
+                self.request_review((i,), "Unknown creature power at combat damage")
+                return
+            if c.power > 0:
+                damage.append((i, c.power, "lifelink" in c.keywords))
+        total = sum(n for _, n, _ in damage)
+        s.combat_damage += total
+        s.turn_combat_damage += total
+        s.commander_damage += sum(n for i, n, _ in damage if i == s.commander_id)
+        s.life += sum(n for _, n, link in damage if link)
+        self.emit("combat_damage_batch", damage=[{"instance_id": i, "amount": n,
+                  "commander": i == s.commander_id, "lifelink": link} for i, n, link in damage],
+                  total=total, target="unblocked_goldfish")
+        for i, n, link in damage:
+            if link:
+                self.emit("gain_life", source_id=i, amount=n, reason="lifelink")
+        self._priority_boundary()
+        self.resolve_stack()
 
     def _enter(self, instance: str, source: Zone):
         s = self.state
@@ -412,18 +619,29 @@ class Game:
         s = self.state
         if s.outcome:
             return
-        if instance_id == s.commander_id or source in (Zone.COMMAND, Zone.RESOLVING) or destination in (Zone.COMMAND, Zone.RESOLVING):
+        if (source not in s.zones or destination not in s.zones
+                or source == destination or instance_id not in s.zones[source]):
+            raise ValueError("Invalid zone transition")
+        if (source in (Zone.COMMAND, Zone.RESOLVING) or destination in (Zone.COMMAND, Zone.RESOLVING)
+                or (instance_id == s.commander_id and destination not in (Zone.GRAVEYARD, Zone.EXILE, Zone.BATTLEFIELD))):
             self.request_review((instance_id,), "Commander or stack zone movement outside supported casting")
             return
         if destination == Zone.BATTLEFIELD:
             d = s.definition(instance_id)
-            if (d.layout != "normal" or "Aura" in d.subtypes or "Legendary" in d.supertypes
+            if (d.layout != "normal" or "Aura" in d.subtypes
                     or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}):
                 self.request_review((instance_id,), "Unsupported battlefield entry")
                 return
             self._enter(instance_id, source)
         else:
+            if source == Zone.BATTLEFIELD and destination == Zone.GRAVEYARD:
+                self._move_to_graveyard_batch((instance_id,), {instance_id: "effect"})
+                if not self._resolving:
+                    self._priority_boundary()
+                return
             s.move(instance_id, source, destination)
+            if instance_id == s.commander_id and destination in (Zone.GRAVEYARD, Zone.EXILE):
+                self._commander_pending = (destination, s.zone_versions[instance_id])
             self.emit("zone_move", instance_id=instance_id, source=source.value,
                       destination=destination.value, zone_version=s.zone_versions[instance_id])
             if not self._resolving:
@@ -501,6 +719,10 @@ class Game:
                 self.move_card(item.target_id, Zone.GRAVEYARD, Zone.HAND)
         elif effect.effect == "exile_enchantment_copy":
             self._exile_enchantment_copy(item)
+        elif effect.effect in ("add_plus_counters", "add_minus_counters"):
+            if source in s.permanents and s.zone_versions[source] == item.source_version:
+                self.add_counters(source, plus=effect.amount if effect.effect == "add_plus_counters" else 0,
+                                  minus=effect.amount if effect.effect == "add_minus_counters" else 0)
         elif effect.effect == "copy_subject":
             i = item.subject_id
             if i not in s.permanents or s.zone_versions[i] != item.subject_version:
@@ -537,11 +759,6 @@ class Game:
         s = self.state
         b = self.behavior(i)
         d = s.definition(i)
-        if "Legendary" in d.supertypes and any(
-                s.definition(j).name == d.name and "Legendary" in s.definition(j).supertypes
-                for j in s.zones[Zone.BATTLEFIELD]):
-            self.request_review((i,), "Legend rule for duplicate legendary permanents not implemented")
-            return
         if "Sorcery" in s.definition(i).types:
             for _ in range(b.draw_on_resolve):
                 self.draw(extra=True, source=i)
@@ -643,6 +860,8 @@ class Game:
                 "graveyard_size": len(s.zones[Zone.GRAVEYARD]),
                 "exile_size": len(s.zones[Zone.EXILE]),
                 "ceased_tokens": len(s.ceased_tokens),
+                "combat_damage": s.combat_damage, "commander_damage": s.commander_damage,
+                "turn_combat_damage": s.turn_combat_damage, "attacks_declared": s.attacks_declared,
                 "outcome": s.outcome}
 
     def _main(self, phase, pilot, action_limit):
@@ -668,6 +887,7 @@ class Game:
         for turn in range(1, turns + 1):
             s.turn, s.lands_played = turn, 0
             self._once_used.clear()
+            s.turn_combat_damage = 0
             self.enter_phase(Phase.UNTAP)
             for permanent in s.permanents.values():
                 permanent.tapped = False
@@ -678,8 +898,15 @@ class Game:
                 self._main(Phase.MAIN1, pilot, action_limit)
             if not s.outcome:
                 self.enter_phase(Phase.COMBAT)
-                self.emit("combat_skipped", reason="Combat not implemented in this checkpoint")
-                self._main(Phase.MAIN2, pilot, action_limit)
+                if self.combat_enabled:
+                    choose = getattr(pilot, "choose_attackers", None)
+                    candidates = self.legal_attackers()
+                    attackers = tuple(choose(self, candidates)) if choose else candidates
+                    self.combat(attackers, pilot=pilot)
+                else:
+                    self.emit("combat_skipped", reason="Combat disabled for noncombat benchmark")
+                if not s.outcome:
+                    self._main(Phase.MAIN2, pilot, action_limit)
             if not s.outcome:
                 self.enter_phase(Phase.END)
                 self.enter_phase(Phase.CLEANUP)
@@ -689,6 +916,12 @@ class Game:
                         raise ValueError("Pilot selected invalid discard")
                     s.move(i, Zone.HAND, Zone.GRAVEYARD)
                     self.emit("discard", instance_id=i, name=s.definition(i).name)
+                for i, p in s.permanents.items():
+                    if p.damage:
+                        self.emit("damage_cleared", instance_id=i, amount=p.damage)
+                        p.damage = 0
+                self._priority_boundary()
+                self.resolve_stack()
             s.assert_invariants()
             self.snapshots.append(self.snapshot())
             if s.outcome:
@@ -696,7 +929,7 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 3, "checkpoint": "M1-compound-graveyard",
+        return {"schema_version": 4, "checkpoint": "M1-combat-sba",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -707,9 +940,12 @@ class Game:
                     "zone_version": s.zone_versions[i], "ceased": i in s.ceased_tokens}
                     for i, c in s.cards.items()},
                 "final_zones": {z.value: list(ids) for z, ids in s.zones.items()},
+                "final_permanents": {i: asdict(p) for i, p in s.permanents.items()},
                 "action_limit_per_main": action_limit, "outcome": s.outcome,
                 "token_limit": self.token_limit, "stack_limit": self.stack_limit,
+                "combat_enabled": self.combat_enabled,
                 "pending_stack": [asdict(i) for i in self.stack],
                 "waiting_triggers": [asdict(i) for i in self._pending_triggers],
-                "scope": "strict curated deck, solo auto-pass stack, limited tokens, no combat or opponents",
+                "scope": ("strict curated deck, solo unblocked combat metric, no opponents" if self.combat_enabled
+                          else "strict curated deck, solo auto-pass stack, combat disabled, no opponents"),
                 "snapshots": self.snapshots, "events": self.events}

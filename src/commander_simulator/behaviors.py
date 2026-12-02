@@ -1,6 +1,7 @@
 """Explicit, bounded behavior primitives for curated goldfish fixtures."""
 from dataclasses import dataclass
 from .mana import ManaSource, Vector, SYMBOLS
+from .characteristics import AnthemSpec
 
 @dataclass(frozen=True)
 class TokenSpec:
@@ -33,7 +34,7 @@ class EffectSpec:
     def __post_init__(self):
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
-                               "copy_subject"):
+                               "copy_subject", "add_plus_counters", "add_minus_counters"):
             raise ValueError("Unsupported effect")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
@@ -59,15 +60,15 @@ class TriggerSpec:
         if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
                                               self.optional, self.once_each_turn)):
             raise ValueError("Trigger flags must be boolean")
-        if self.event == "self_enter" and self.other_only:
+        if self.event in ("self_enter", "self_attack", "self_dies") and self.other_only:
             raise ValueError("Self-entry trigger cannot exclude itself")
-        if self.event not in ("cast", "enter", "self_enter"):
+        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies"):
             raise ValueError("Unsupported trigger event")
         EffectSpec(self.effect, self.amount, self.token)
         if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
             raise ValueError("Invalid compound effect")
         if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
-                          or any(e.effect in TARGETED_EFFECTS | {"copy_subject"} for e in self.then)):
+                          or any(e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters"} for e in self.then)):
             raise ValueError("Targeted or subject-copy compound effects not implemented")
         if self.effect == "copy_subject" and self.event not in ("enter", "self_enter"):
             raise ValueError("Subject copy requires entrance event")
@@ -94,12 +95,24 @@ class Behavior:
     token_multiplier: int = 1
     copyable: bool = False
     resolve_effects: tuple[EffectSpec, ...] = ()
+    vigilance: bool = False
+    lifelink: bool = False
+    indestructible: bool = False
+    anthems: tuple[AnthemSpec, ...] = ()
+    counter_multiplier: int = 1
 
     def __post_init__(self):
+        if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
+                                              self.indestructible)):
+            raise ValueError("Invalid keyword flag")
+        if not isinstance(self.anthems, tuple) or any(not isinstance(a, AnthemSpec) for a in self.anthems):
+            raise ValueError("Invalid anthem specification")
+        if type(self.counter_multiplier) is not int or not 1 <= self.counter_multiplier <= 10:
+            raise ValueError("Invalid counter multiplier")
         if (not isinstance(self.resolve_effects, tuple)
-                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject"}
+                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters"}
                        for e in self.resolve_effects)):
-            raise ValueError("Only untargeted resolution effects supported")
+            raise ValueError("Only untargeted resolution effects without a permanent source supported")
         if type(self.copyable) is not bool:
             raise ValueError("Copy safety flag must be boolean")
         if any(not isinstance(a, TriggerSpec) for a in self.triggers):

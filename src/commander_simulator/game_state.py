@@ -37,6 +37,9 @@ class CardInstance:
 class PermanentState:
     entered_turn: int
     tapped: bool = False
+    plus_counters: int = 0
+    minus_counters: int = 0
+    damage: int = 0
 
 @dataclass
 class GameState:
@@ -56,6 +59,10 @@ class GameState:
     outcome: str | None = None
     zone_versions: dict[str, int] = field(default_factory=dict)
     ceased_tokens: set[str] = field(default_factory=set)
+    combat_damage: int = 0
+    commander_damage: int = 0
+    attacks_declared: int = 0
+    turn_combat_damage: int = 0
 
     def __post_init__(self) -> None:
         # A card's stable instance ID is for replay; the version marks its
@@ -132,6 +139,9 @@ class GameState:
             raise AssertionError("Token outside supported zones")
         if set(self.permanents) != set(self.zones[Zone.BATTLEFIELD]):
             raise AssertionError("Permanent state does not match battlefield")
+        if any(type(n) is not int or n < 0 for p in self.permanents.values()
+               for n in (p.plus_counters, p.minus_counters, p.damage)):
+            raise AssertionError("Invalid counters or damage")
         if self.commander_id not in self.cards:
             raise AssertionError("Commander instance missing")
         if any(n < 0 for n in self.mana_pool) or self.lands_played not in (0, 1):

@@ -15,7 +15,9 @@ def fixture():
     def add(name, cost, types, identity, behavior, count=1, commander=False):
         card_id = f"synthetic-{len(definitions):03}"
         definitions.append(CardDefinition(card_id, name, cost, types, identity,
-                            (), "synthetic-turn-demo-v1", Coverage.SUPPORTED))
+                            (), "synthetic-turn-demo-v1", Coverage.SUPPORTED,
+                            power="2" if "Creature" in types else None,
+                            toughness="2" if "Creature" in types else None))
         behaviors[card_id] = behavior
         if not commander:
             main.extend([name] * count)
@@ -48,9 +50,10 @@ def main():
     p = argparse.ArgumentParser(description="Synthetic eight-turn replay")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--turns", type=int, default=8)
+    p.add_argument("--combat", action="store_true", help="Measure unblocked combat (no win claims)")
     args = p.parse_args()
     deck, catalog, behaviors = fixture()
-    game = Game(deck, catalog, behaviors, args.seed)
+    game = Game(deck, catalog, behaviors, args.seed, combat=args.combat)
     report = game.run(DevelopmentPilot(), args.turns)
     print(json.dumps(report, indent=2))
 
