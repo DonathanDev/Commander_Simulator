@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "cards": [
+    {
+      "card_id": "fixture-001",
+      "name": "Workshop Grove",
+      "mana_cost": null,
+      "types": ["Land"],
+      "color_identity": ["G"],
+      "roles": ["mana_source"],
+      "source_revision": "synthetic-fixtures-v1",
+      "coverage": "metadata_only"
+    },
+    {
+      "card_id": "fixture-002",
+      "name": "Threefold Artisan",
+      "mana_cost": "{2}{W}{B}{G}",
+      "types": ["Creature", "Enchantment"],
+      "color_identity": ["W", "B", "G"],
+      "roles": ["payoff"],
+      "source_revision": "synthetic-fixtures-v1",
+      "coverage": "metadata_only"
+    }
+  ]
+}
