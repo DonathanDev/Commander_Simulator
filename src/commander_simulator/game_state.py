@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from collections import Counter
 from .cards import CardDefinition
+from .behaviors import TokenSpec
 from .mana import Vector, ZERO
 
 class Zone(StrEnum):
@@ -29,6 +30,8 @@ class Phase(StrEnum):
 class CardInstance:
     instance_id: str
     definition: CardDefinition
+    is_token: bool = False
+    token_spec: TokenSpec | None = None
 
 @dataclass
 class PermanentState:
@@ -55,10 +58,23 @@ class GameState:
     def definition(self, instance_id: str) -> CardDefinition:
         return self.cards[instance_id].definition
 
+    def add_tokens(self, instances: tuple[CardInstance, ...], *, tapped: bool = False) -> None:
+        """Place a complete batch before any entrance triggers are discovered."""
+        ids = [c.instance_id for c in instances]
+        if len(set(ids)) != len(ids) or any(i in self.cards for i in ids) or any(not c.is_token for c in instances):
+            raise ValueError("Invalid token batch")
+        for c in instances:
+            self.cards[c.instance_id] = c
+            self.zones[Zone.BATTLEFIELD].append(c.instance_id)
+            self.permanents[c.instance_id] = PermanentState(self.turn, tapped)
+        self.assert_invariants()
+
     def move(self, instance_id: str, source: Zone, destination: Zone,
              *, tapped: bool = False) -> None:
         if source == destination or instance_id not in self.zones[source]:
             raise ValueError("Invalid zone transition")
+        if self.cards[instance_id].is_token:
+            raise ValueError("Token zone changes are not implemented")
         self.zones[source].remove(instance_id)
         if source == Zone.BATTLEFIELD:
             del self.permanents[instance_id]
@@ -71,6 +87,8 @@ class GameState:
         located = Counter(i for zone in self.zones.values() for i in zone)
         if located != Counter(self.cards.keys()):
             raise AssertionError("Card conservation or duplicate zone membership violated")
+        if any(c.is_token and i not in self.permanents for i, c in self.cards.items()):
+            raise AssertionError("Token outside supported battlefield zone")
         if set(self.permanents) != set(self.zones[Zone.BATTLEFIELD]):
             raise AssertionError("Permanent state does not match battlefield")
         if self.commander_id not in self.cards:

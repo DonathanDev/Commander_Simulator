@@ -10,11 +10,11 @@ class DevelopmentPilot:
             b = game.behavior(action.instance_id)
             if action.kind == "land":
                 return 100 if not b.enters_tapped else 90
-            if b.draw_on_cast_type or b.draw_on_enter_type:
+            if any(t.effect == "draw" and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
             if b.mana_options or b.mana_count_type or b.reduce_type:
                 return 70
-            if b.draw_on_resolve or b.draw_on_self_enter:
+            if b.draw_on_resolve or b.draw_on_self_enter or b.triggers or b.token_multiplier != 1:
                 return 60
             return 30 + min(d.fixed_cost().total, 20)
         best = min(actions, key=lambda a: (-score(a), a.instance_id))
@@ -28,3 +28,17 @@ class DevelopmentPilot:
             0 if game.state.definition(i).is_land and lands > 2 else 1 if not game.state.definition(i).is_land else 2,
             -(game.state.definition(i).fixed_cost().total if not game.state.definition(i).is_land else 0),
             i))
+
+
+    def order_triggers(self, game, pending):
+        # Stable default, with token creation resolving before populate when
+        # both are waiting; other effects retain deterministic relative order.
+        priority = {"populate": 0, "gain_life": 1, "draw": 2, "create_token": 3}
+        return tuple(i.item_id for i in sorted(pending, key=lambda i: priority[i.effect.effect]))
+
+    def choose_populate(self, game, candidates):
+        # Prefer a copyable engine over a vanilla creature, then stable ID.
+        def score(i):
+            b = game.behavior(i)
+            return (-b.token_multiplier, -len(b.triggered_abilities()), i)
+        return min(candidates, key=score)

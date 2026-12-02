@@ -1,15 +1,11 @@
-"""Deterministic solo turn engine; strict curated behavior coverage.
-
-No opponents, attacks, priority, target selection, tokens, replacement
-effects, or arbitrary card rules. The explicit behavior set is deliberately
-small; metadata-only cards are not playable.
-"""
+"""Deterministic solo turn engine; bounded stack, token and trigger coverage."""
 from collections import Counter
 from dataclasses import dataclass, asdict
 import hashlib
 import json
-from .behaviors import Behavior
-from .cards import CardCatalog, Coverage
+from .behaviors import Behavior, TokenSpec
+from .events import RulesEvent, StackItem
+from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
 from .mana import ManaSource, Payment, ZERO, mana, plan_payment
@@ -32,7 +28,12 @@ class Game:
     def __init__(self, deck: Deck, catalog: CardCatalog,
                  behaviors: dict[str, Behavior], seed: int,
                  *, fixed_order: tuple[str, ...] | None = None,
-                 policy: LandPolicy = LandPolicy()):
+                 policy: LandPolicy = LandPolicy(),
+                 token_limit: int = 8192, stack_limit: int = 50000):
+        if type(token_limit) is not int or not 1 <= token_limit <= 50000:
+            raise ValueError("Invalid token limit")
+        if type(stack_limit) is not int or not 1 <= stack_limit <= 100000:
+            raise ValueError("Invalid stack limit")
         deck.validate()
         names = deck.main + deck.commanders
         definitions = {}
@@ -67,7 +68,7 @@ class Game:
                     raise ValueError(f"Unsupported spell type: {definition.name}")
                 if types == {"Sorcery"} and (b.mana_options or b.enters_tapped or b.haste
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
-                        or b.mana_count_type or b.reduce_type):
+                        or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1):
                     raise ValueError(f"Unsupported sorcery behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -105,6 +106,12 @@ class Game:
         self.deck_digest = deck.digest()
         self.initial_zones = {z.value: list(ids) for z, ids in zones.items()}
         self.events = []
+        self.stack: list[StackItem] = []
+        self.token_limit = token_limit
+        self.stack_limit = stack_limit
+        self._next_item = 0
+        self._next_token = 0
+        self._pilot = None
         self.snapshots = []
         self.state.assert_invariants()
         self.emit("opening", hand=list(hand), attempts=[list(a) for a in attempts],
@@ -125,13 +132,21 @@ class Game:
         names = tuple(dict.fromkeys(self.state.definition(i).name for i in instance_ids))
         evidence = self.catalog.review_context(names, question)
         self.state.outcome = "review_required"
-        self.emit("review_required", instance_ids=list(instance_ids), evidence=evidence)
+        self.emit("review_required", instance_ids=list(instance_ids), evidence=evidence,
+                  context={"seed": self.seed, "card_data_digest": self.card_data_digest,
+                           "state": self.snapshot(), "pending_stack": [asdict(i) for i in self.stack],
+                           "permanents": [{"instance_id": i, "name": self.state.definition(i).name,
+                                           "is_token": self.state.cards[i].is_token,
+                                           **asdict(self.state.permanents[i])}
+                                          for i in self.state.zones[Zone.BATTLEFIELD]]})
         return evidence
 
     def behavior(self, instance_id: str) -> Behavior:
         return self.behaviors[self.state.definition(instance_id).card_id]
 
     def enter_phase(self, phase: Phase):
+        if self.stack:
+            raise ValueError("Cannot advance phase with a pending stack")
         if self.state.mana_pool != ZERO:
             self.emit("mana_emptied", amount=list(self.state.mana_pool))
         self.state.mana_pool = ZERO
@@ -172,7 +187,7 @@ class Game:
 
     def legal_actions(self) -> tuple[Action, ...]:
         s = self.state
-        if s.outcome or s.phase not in (Phase.MAIN1, Phase.MAIN2):
+        if s.outcome or self.stack or s.phase not in (Phase.MAIN1, Phase.MAIN2):
             return ()
         actions = []
         sources = self.sources()
@@ -196,35 +211,201 @@ class Game:
                 actions.append(Action("cast", i, payment))
         return tuple(actions)
 
-    def _trigger(self, event: str, subject: str, observers: tuple[str, ...]):
-        types = self.state.definition(subject).types
-        for i in observers:
-            b = self.behavior(i)
-            required = b.draw_on_cast_type if event == "cast" else b.draw_on_enter_type
-            if required and required in types:
-                self.emit("trigger", source_id=i, event=event, subject_id=subject)
-                self.draw(extra=True, source=i)
-                if self.state.outcome:
-                    break
+    def _item(self, kind, source, subject, event=None, effect=None):
+        item = StackItem(self._next_item, kind, source, subject, event, effect)
+        self._next_item += 1
+        return item
+
+    def _cap(self, kind: str, **payload):
+        self.state.outcome = kind
+        self.emit(kind, **payload)
+
+    def _queue_triggers(self, event: RulesEvent):
+        """Discover all matches against the post-event battlefield, then order once."""
+        s = self.state
+        if s.outcome:
+            return
+        pending = []
+        observers = [(i, self.behavior(i).triggered_abilities())
+                     for i in s.zones[Zone.BATTLEFIELD]]
+        observers = [(i, abilities) for i, abilities in observers if abilities]
+        for subject in event.subjects:
+            types = s.definition(subject).types
+            for i, abilities in observers:
+                for ability in abilities:
+                    matches = ability.event == event.kind or (
+                        ability.event == "self_enter" and event.kind == "enter" and i == subject)
+                    if (matches and (ability.subject_type is None or ability.subject_type in types)
+                            and not (ability.other_only and i == subject)
+                            and not (ability.nontoken_only and s.cards[subject].is_token)):
+                        if len(pending) + len(self.stack) >= self.stack_limit:
+                            self._cap("stack_cap", limit=self.stack_limit, stage="discovery")
+                            return
+                        pending.append(self._item("trigger", i, subject, ability.event, ability))
+        if not pending:
+            return
+        # Order bottom-to-top: the final entry resolves first. Hooks receive
+        # immutable items and must return each ID exactly once.
+        order = getattr(self._pilot, "order_triggers", None)
+        chosen = tuple(order(self, tuple(pending))) if order else tuple(i.item_id for i in pending)
+        by_id = {i.item_id: i for i in pending}
+        if Counter(chosen) != Counter(by_id.keys()):
+            raise ValueError("Invalid trigger ordering")
+        self.emit("trigger_order", item_ids=list(chosen), order="bottom_to_top")
+        for key in chosen:
+            item = by_id[key]
+            self.stack.append(item)
+            self.emit("trigger", item_id=item.item_id, source_id=item.source_id,
+                      event=item.event, subject_id=item.subject_id,
+                      effect=item.effect.effect)
 
     def _enter(self, instance: str, source: Zone):
         s = self.state
         b = self.behavior(instance)
         s.move(instance, source, Zone.BATTLEFIELD, tapped=b.enters_tapped)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
-                  tapped=b.enters_tapped)
-        # Existing and new permanents can observe this entrance. Self-specific
-        # and general type-based triggers are separate authored primitives.
-        self._trigger("enter", instance, tuple(s.zones[Zone.BATTLEFIELD]))
-        for _ in range(b.draw_on_self_enter):
-            if s.outcome:
-                break
-            self.emit("trigger", source_id=instance, event="self_enter", subject_id=instance)
-            self.draw(extra=True, source=instance)
+                  tapped=b.enters_tapped, is_token=False)
+        self._queue_triggers(RulesEvent("enter", (instance,)))
 
-    def execute(self, action: Action, reason: str = "manual"):
+    def _token_definition(self, spec: TokenSpec):
+        digest = hashlib.sha256(json.dumps(asdict(spec), sort_keys=True).encode()).hexdigest()
+        # Generated plain tokens have no abilities. Color identity is not
+        # a token color field; the original spec retains actual colors.
+        return CardDefinition("token-" + digest, spec.name, None, spec.types, (), (),
+                              "authored-token-v1", Coverage.SUPPORTED)
+
+    def _create_batch(self, definition: CardDefinition, spec: TokenSpec | None,
+                      count: int, source_id: str, *, copied_from: str | None = None):
+        s = self.state
+        if s.outcome:
+            return ()
+        if source_id not in s.cards:
+            raise ValueError("Unknown token creation source")
+        if type(count) is not int or count < 1:
+            raise ValueError("Token count must be positive")
+        # Only unconditional, controller-owned multiply replacements are
+        # supported. Snapshot BEFORE entry; each source applies once.
+        replacements = [(i, self.behavior(i).token_multiplier)
+                        for i in s.zones[Zone.BATTLEFIELD]
+                        if self.behavior(i).token_multiplier != 1]
+        requested = count
+        for i, factor in replacements:
+            before = count
+            count *= factor
+            self.emit("replacement", event="create_token", source_id=i,
+                      before=before, after=count)
+            if count + self._next_token > self.token_limit:
+                self._cap("token_cap", limit=self.token_limit, requested=count)
+                return ()
+        if count + self._next_token > self.token_limit:
+            self._cap("token_cap", limit=self.token_limit, requested=count)
+            return ()
+        if spec is not None:
+            self.behaviors.setdefault(definition.card_id, Behavior())
+        instances = tuple(CardInstance(f"token-{self._next_token + n:06}", definition,
+                                       is_token=True, token_spec=spec)
+                          for n in range(count))
+        self._next_token += count
+        ids = tuple(c.instance_id for c in instances)
+        tapped = self.behaviors[definition.card_id].enters_tapped
+        s.add_tokens(instances, tapped=tapped)
+        self.emit("create_tokens", source_id=source_id, requested=requested,
+                  count=count, instance_ids=list(ids), copied_from=copied_from)
+        for i in ids:
+            self.emit("enter", instance_id=i, name=definition.name, tapped=tapped, is_token=True)
+        self._queue_triggers(RulesEvent("enter", ids))
+        return ids
+
+    def create_tokens(self, spec: TokenSpec, count: int, source_id: str):
+        """Handler primitive, not a free player action; caller resolves stack."""
+        return self._create_batch(self._token_definition(spec), spec, count, source_id)
+
+    def create_copies(self, instance_id: str, count: int, source_id: str):
+        """Copy an authored nonlegendary battlefield object without mutable state.
+
+        Not a generic clone/legend/continuous-effect rules implementation.
+        Must only be invoked by a verified effect handler.
+        """
+        s = self.state
+        if instance_id not in s.permanents:
+            raise ValueError("Copy source must be on battlefield")
+        card = s.cards[instance_id]
+        if (card.definition.is_land or instance_id == s.commander_id
+                or (not card.is_token and not self.behavior(instance_id).copyable)):
+            self.request_review((instance_id,), "Unsupported copy source; verify copiable values and legend rules.")
+            return ()
+        return self._create_batch(card.definition, card.token_spec, count, source_id,
+                                  copied_from=instance_id)
+
+    def _populate(self, source: str):
+        s = self.state
+        choices = tuple(i for i in s.zones[Zone.BATTLEFIELD]
+                        if s.cards[i].is_token and "Creature" in s.definition(i).types)
+        if not choices:
+            self.emit("populate", source_id=source, chosen_id=None)
+            return
+        choose = getattr(self._pilot, "choose_populate", None)
+        selected = choose(self, choices) if choose else choices[0]
+        if selected not in choices:
+            raise ValueError("Invalid populate choice")
+        self.emit("populate", source_id=source, chosen_id=selected)
+        self.create_copies(selected, 1, source)
+
+    def _resolve_trigger(self, item: StackItem):
+        ability = item.effect
+        assert ability is not None
+        if ability.effect == "draw":
+            for _ in range(ability.amount):
+                self.draw(extra=True, source=item.source_id)
+                if self.state.outcome:
+                    break
+        elif ability.effect == "gain_life":
+            self.state.life += ability.amount
+            self.emit("gain_life", source_id=item.source_id, amount=ability.amount)
+        elif ability.effect == "create_token":
+            assert ability.token is not None
+            self.create_tokens(ability.token, ability.amount, item.source_id)
+        elif ability.effect == "populate":
+            self._populate(item.source_id)
+
+    def _resolve_spell(self, i: str):
+        s = self.state
+        b = self.behavior(i)
+        if "Sorcery" in s.definition(i).types:
+            for _ in range(b.draw_on_resolve):
+                self.draw(extra=True, source=i)
+                if s.outcome:
+                    return
+            s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
+            self.emit("resolve", instance_id=i, destination="graveyard")
+        else:
+            # Record the spell resolution before its newly discovered ETB
+            # triggers are placed on the stack.
+            s.move(i, Zone.RESOLVING, Zone.BATTLEFIELD, tapped=b.enters_tapped)
+            self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=b.enters_tapped, is_token=False)
+            self.emit("resolve", instance_id=i, destination="battlefield")
+            self._queue_triggers(RulesEvent("enter", (i,)))
+
+    def resolve_stack(self):
+        """Solo auto-pass priority; no responses or multiplayer APNAP."""
+        resolved = 0
+        while self.stack and not self.state.outcome:
+            if resolved >= self.stack_limit:
+                self._cap("stack_cap", limit=self.stack_limit, stage="resolution")
+                break
+            item = self.stack.pop()
+            resolved += 1
+            self.emit("stack_resolve", item_id=item.item_id, stack_kind=item.kind,
+                      source_id=item.source_id)
+            if item.kind == "spell":
+                self._resolve_spell(item.source_id)
+            else:
+                self._resolve_trigger(item)
+
+    def execute(self, action: Action, reason: str = "manual", *, pilot=None):
         if action not in self.legal_actions():
             raise ValueError("Illegal or stale action")
+        self._pilot = pilot
         s = self.state
         i = action.instance_id
         d = s.definition(i)
@@ -248,26 +429,11 @@ class Game:
             if source == Zone.COMMAND:
                 s.commander_casts += 1
             self.emit("cast", instance_id=i, name=d.name, origin=source.value)
-            self._trigger("cast", i, tuple(s.zones[Zone.BATTLEFIELD]))
-            if s.outcome:
-                return  # Pending spell remains in resolving zone in terminal trace.
-            b = self.behavior(i)
-            if "Sorcery" in d.types:
-                for _ in range(b.draw_on_resolve):
-                    self.draw(extra=True, source=i)
-                    if s.outcome:
-                        return
-                s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
-                self.emit("resolve", instance_id=i, destination="graveyard")
-            else:
-                self._enter(i, Zone.RESOLVING)
-                if s.outcome:
-                    return
-                for _ in range(b.draw_on_resolve):
-                    self.draw(extra=True, source=i)
-                    if s.outcome:
-                        return
-                self.emit("resolve", instance_id=i, destination="battlefield")
+            item = self._item("spell", i, i)
+            self.stack.append(item)
+            self.emit("stack_push", item_id=item.item_id, stack_kind="spell", source_id=i)
+            self._queue_triggers(RulesEvent("cast", (i,)))
+        self.resolve_stack()
         s.assert_invariants()
 
     def snapshot(self):
@@ -280,9 +446,10 @@ class Game:
                 "permanents": len(definitions),
                 "enchantments": sum("Enchantment" in d.types for d in definitions),
                 "creatures": sum("Creature" in d.types for d in definitions),
-                "draw_engines": sum(bool(self.behavior(i).draw_on_cast_type or
-                                         self.behavior(i).draw_on_enter_type)
+                "draw_engines": sum(any(a.effect == "draw" and a.event != "self_enter"
+                                        for a in self.behavior(i).triggered_abilities())
                                     for i in s.zones[Zone.BATTLEFIELD]),
+                "tokens": sum(s.cards[i].is_token for i in s.zones[Zone.BATTLEFIELD]),
                 "extra_draws": s.extra_draws, "spells_cast": s.spells_cast,
                 "mana_spent": s.mana_spent, "commander_casts": s.commander_casts,
                 "graveyard_size": len(s.zones[Zone.GRAVEYARD]),
@@ -297,7 +464,7 @@ class Game:
             if action is None:
                 self.emit("pass", reason=reason)
                 return
-            self.execute(action, reason)
+            self.execute(action, reason, pilot=pilot)
         if not self.state.outcome and self.legal_actions():
             self.state.outcome = "action_cap"
             self.emit("action_cap")
@@ -338,15 +505,18 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 1, "checkpoint": "M1-turn-engine",
+        return {"schema_version": 2, "checkpoint": "M1-stack-tokens",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
                 "initial_zones": self.initial_zones,
                 "card_instances": {i: {"name": c.definition.name,
-                    "definition_id": c.definition.card_id, "source_revision": c.definition.source_revision}
+                    "definition_id": c.definition.card_id, "source_revision": c.definition.source_revision,
+                    "is_token": c.is_token, "token_spec": asdict(c.token_spec) if c.token_spec else None}
                     for i, c in s.cards.items()},
                 "final_zones": {z.value: list(ids) for z, ids in s.zones.items()},
                 "action_limit_per_main": action_limit, "outcome": s.outcome,
-                "scope": "strict synthetic deck, solo main phases, no combat or opponents",
+                "token_limit": self.token_limit, "stack_limit": self.stack_limit,
+                "pending_stack": [asdict(i) for i in self.stack],
+                "scope": "strict curated deck, solo auto-pass stack, limited tokens, no combat or opponents",
                 "snapshots": self.snapshots, "events": self.events}
