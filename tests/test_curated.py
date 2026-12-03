@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 66)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 67)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -514,6 +514,53 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertEqual(len(copies),2)
         self.assertTrue(all(g.state.permanents[i].named_counters["lore"]==2 for i in copies))
 
+    def test_actual_linked_exile_and_colored_cycling(self):
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Battle at the Helvault", "Grasp of Fate", "Cast Out", "Eidolon of Blossoms",
+                 "Enchantress's Presence", "Doubling Season", "Plains")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()))
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main, combat=True)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        eid, presence, hel = (ids[n] for n in ("Eidolon of Blossoms","Enchantress's Presence","Battle at the Helvault"))
+        for n in ("Doubling Season","Eidolon of Blossoms","Enchantress's Presence"):
+            g.state.move(ids[n],Zone.HAND,Zone.BATTLEFIELD)
+        # Two entry chapters require two choices at stack placement.
+        class Blink(DevelopmentPilot):
+            def choose_linked_exile_target(self, game, item, candidates):
+                selected = eid if item.chapter_number == 1 else presence
+                return selected if selected in candidates else None
+        pilot = Blink()
+        g.state.mana_pool = mana("W","W","G","G","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==hel),pilot=pilot)
+        self.assertEqual({l.target_id for l in g.linked_exiles},{eid,presence})
+        self.assertTrue(all(i in g.state.zones[Zone.EXILE] for i in (eid,presence)))
+        draws = g.state.extra_draws
+        g.state.turn += 1
+        g.enter_phase(Phase.MAIN1)
+        self.assertIn(hel,g.state.zones[Zone.GRAVEYARD])
+        self.assertEqual(g.linked_exiles,[])
+        self.assertTrue(all(i in g.state.permanents for i in (eid,presence)))
+        self.assertEqual(g.state.extra_draws-draws,2)
+        self.assertEqual(len([e for e in g.events if e["kind"]=="linked_return"]),2)
+        # Only white can pay Cast Out's cycling ability. No casting trigger.
+        cast_out=ids["Cast Out"]
+        g.state.mana_pool=mana("G")
+        self.assertFalse(any(a.kind=="cycle" and a.instance_id==cast_out for a in g.legal_actions()))
+        g.state.mana_pool=mana("W")
+        g.execute(next(a for a in g.legal_actions() if a.kind=="cycle" and a.instance_id==cast_out),pilot=pilot)
+        self.assertIn(cast_out,g.state.zones[Zone.GRAVEYARD])
+        self.assertFalse(any(e["kind"]=="cast" and e["instance_id"]==cast_out for e in g.events))
+        # Grasp chooses no opposing targets and never offers own targets.
+        grasp=ids["Grasp of Fate"]
+        g.state.mana_pool=mana("W","W","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==grasp and a.kind=="cast"),pilot=pilot)
+        self.assertEqual(g.linked_exiles,[])
+        self.assertTrue(any(e["kind"]=="grasp_targets" and e["selected_ids"]==[] for e in g.events))
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -527,4 +574,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],12)
+        self.assertEqual(a["schema_version"],13)

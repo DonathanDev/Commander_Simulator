@@ -24,3 +24,12 @@ class StackItem:
     chosen_color: str | None = None
     mode_index: int | None = None
     chapter_number: int | None = None
+
+
+@dataclass(frozen=True)
+class LinkedExile:
+    """One duration-exile link between two specific zone objects."""
+    source_id: str
+    source_version: int
+    target_id: str
+    target_version: int

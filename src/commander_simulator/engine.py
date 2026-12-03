@@ -5,7 +5,7 @@ import hashlib
 import json
 import random
 from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec
-from .events import RulesEvent, StackItem
+from .events import RulesEvent, StackItem, LinkedExile
 from .characteristics import (battlefield_characteristics, battlefield_types, battlefield_supertypes,
                               battlefield_subtypes, TemporaryAnimation)
 from .cards import CardCatalog, CardDefinition, Coverage
@@ -129,6 +129,7 @@ class Game:
         self.initial_zones = {z.value: list(ids) for z, ids in zones.items()}
         self.events = []
         self.stack: list[StackItem] = []
+        self.linked_exiles: list[LinkedExile] = []
         self.combat_enabled = combat
         self._combat_turn = -1
         self._commander_pending: tuple[Zone, int] | None = None
@@ -166,6 +167,7 @@ class Game:
                   context={"seed": self.seed, "card_data_digest": self.card_data_digest,
                            "state": self.snapshot(), "pending_stack": [asdict(i) for i in self.stack],
                            "waiting_triggers": [asdict(i) for i in self._pending_triggers],
+                           "linked_exiles": [asdict(i) for i in self.linked_exiles],
                            "resolving_item": asdict(self._current_item) if self._current_item else None,
                            "zones": {z.value: list(ids) for z, ids in self.state.zones.items()},
                            "permanents": [{"instance_id": i, "name": self.state.definition(i).name,
@@ -360,16 +362,17 @@ class Game:
         all_types = self._all_basic_types_active()
         for i in s.zones[Zone.HAND] + s.zones[Zone.COMMAND]:
             d = s.definition(i)
+            behavior = self.behavior(i)
+            cycling = (ManaCost.parse(behavior.cycling_cost) if behavior.cycling_cost is not None
+                       else ManaCost(behavior.cycling_generic) if behavior.cycling_generic else None)
+            if cycling is not None and i in s.zones[Zone.HAND]:
+                if cycling not in payments:
+                    payments[cycling] = plan_payment(cycling, sources, s.mana_pool)
+                if payments[cycling] is not None:
+                    actions.append(Action("cycle", i, payments[cycling]))
             if d.is_land:
                 if s.lands_played < land_limit and i in s.zones[Zone.HAND]:
                     actions.append(Action("land", i))
-                cycling = self.behavior(i).cycling_generic
-                if cycling and i in s.zones[Zone.HAND]:
-                    cost = ManaCost(cycling)
-                    if cost not in payments:
-                        payments[cost] = plan_payment(cost, sources, s.mana_pool)
-                    if payments[cost] is not None:
-                        actions.append(Action("cycle", i, payments[cost]))
                 continue
             if i in s.zones[Zone.COMMAND] and i != s.commander_id:
                 continue
@@ -527,6 +530,7 @@ class Game:
         """Perform supported state checks before collecting waiting triggers."""
         if self.state.outcome:
             return
+        self._release_linked_exiles()
         self._state_based_actions()
         if self.state.outcome:
             return
@@ -549,14 +553,25 @@ class Game:
         skipped_chapter = False
         for key in chosen:
             item = by_id[key]
-            if item.effect.effect == "opponent_nonland_destroy":
+            if item.effect.effect in ("opponent_nonland_destroy", "opponent_nonland_exile"):
                 self.emit("trigger_no_legal_target", item_id=item.item_id,
                           reason="inert_opponents", chapter=item.chapter_number)
                 skipped_chapter |= item.chapter_number is not None
                 continue
             if item.effect.effect == "helvault_exile":
+                candidates = self._linked_exile_candidates()
+                chooser = getattr(self._pilot, "choose_linked_exile_target", None)
+                selected = chooser(self, item, candidates) if chooser and candidates else None
+                if selected is not None and selected not in candidates:
+                    raise ValueError("Invalid Helvault target")
+                item = replace(item, target_id=selected,
+                               target_version=self.state.zone_versions[selected] if selected is not None else None)
                 self.emit("helvault_targets", item_id=item.item_id, source_id=item.source_id,
-                          selected_ids=[], reason="zero_target_goldfish_policy")
+                          selected_ids=[selected] if selected is not None else [],
+                          reason="own_target" if selected is not None else "zero_target_goldfish_policy")
+            if item.effect.effect == "grasp_exile":
+                self.emit("grasp_targets", item_id=item.item_id, source_id=item.source_id,
+                          selected_ids=[], reason="inert_opponents")
             if item.effect.modes:
                 chooser = getattr(self._pilot, "choose_trigger_mode", None)
                 mode = chooser(self, item, item.effect.modes) if chooser else 0
@@ -593,7 +608,8 @@ class Game:
         if skipped_chapter:
             self._priority_boundary()
 
-    def _move_to_graveyard_batch(self, victims: tuple[str, ...], reasons: dict[str, str]):
+    def _move_to_graveyard_batch(self, victims: tuple[str, ...], reasons: dict[str, str],
+                                 *, defer_linked_returns: bool = False):
         """Capture dies listeners before any of the simultaneous departures."""
         s = self.state
         effective = battlefield_types(self)
@@ -612,6 +628,8 @@ class Game:
                 self.emit("dies", instance_id=i, reason=reasons[i])
             if i == s.commander_id:
                 self._commander_pending = (Zone.GRAVEYARD, s.zone_versions[i])
+        if not defer_linked_returns:
+            self._release_linked_exiles()
 
     def _state_based_actions(self):
         """Restricted simultaneous SBA waves, with re-evaluation to a fixed point."""
@@ -687,7 +705,7 @@ class Game:
             # Capture pre-event observers BEFORE counter cancellation or removal.
             # All victims are chosen from the same initial battlefield.
             if reasons:
-                self._move_to_graveyard_batch(tuple(reasons), reasons)
+                self._move_to_graveyard_batch(tuple(reasons), reasons, defer_linked_returns=True)
                 if s.outcome:
                     return
             for i, n in cancel:
@@ -702,7 +720,10 @@ class Game:
             ceased = s.cease_tokens()
             for i in ceased:
                 self.emit("token_ceased", instance_id=i)
-            if not (reasons or cancel or prior_commander or ceased):
+            # Complete the entire simultaneous SBA wave (including commander
+            # choices) before duration effects return any cards.
+            returned = self._release_linked_exiles()
+            if not (reasons or cancel or prior_commander or ceased or returned):
                 break
         if not s.outcome:
             echoes = tuple(i for i in s.permanents if self.behavior(i).land_mana_echo)
@@ -975,6 +996,7 @@ class Game:
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
                   tapped=tapped, is_token=False)
         self._entry_lore((instance,), lore_replacements)
+        self._release_linked_exiles()
         self._queue_triggers(RulesEvent("enter", (instance,)))
 
     def _token_definition(self, spec: TokenSpec):
@@ -1182,8 +1204,97 @@ class Game:
                 self._commander_pending = (destination, s.zone_versions[instance_id])
             self.emit("zone_move", instance_id=instance_id, source=source.value,
                       destination=destination.value, zone_version=s.zone_versions[instance_id])
+            self._release_linked_exiles()
             if not self._resolving:
                 self._priority_boundary()
+
+    def _linked_exile_candidates(self):
+        """Only controlled nonland non-Saga permanents in the solo scope."""
+        types = battlefield_types(self)
+        return tuple(i for i, t in types.items()
+                     if "Land" not in t and "Saga" not in self.state.definition(i).subtypes)
+
+    def _linked_exile(self, item: StackItem):
+        s = self.state
+        i, source = item.target_id, item.source_id
+        if i is None:
+            self.emit("helvault_exile_skipped", source_id=source, item_id=item.item_id,
+                      selected_ids=[], reason="zero_target_goldfish_policy")
+            return
+        if source not in s.permanents or s.zone_versions[source] != item.source_version:
+            self.emit("linked_exile_skipped", source_id=source, target_id=i, reason="source_departed")
+            return
+        if i not in self._linked_exile_candidates() or s.zone_versions[i] != item.target_version:
+            self.emit("trigger_fizzled", item_id=item.item_id, target_id=i)
+            return
+        # Move before registering the link, so any links from the exiled
+        # object itself end immediately. No priority until resolution ends.
+        s.move(i, Zone.BATTLEFIELD, Zone.EXILE)
+        self.emit("zone_move", instance_id=i, source="battlefield", destination="exile",
+                  zone_version=s.zone_versions[i], reason="linked_exile")
+        link = LinkedExile(source, item.source_version, i, s.zone_versions[i])
+        self.linked_exiles.append(link)
+        self.emit("linked_exile", **asdict(link), item_id=item.item_id)
+        if i == s.commander_id:
+            self._commander_pending = (Zone.EXILE, s.zone_versions[i])
+        self._release_linked_exiles()
+
+    def _release_linked_exiles(self):
+        """End duration effects on departure; return all eligible cards at once.
+
+        Call immediately after a movement event (or after the complete SBA
+        wave), not as a triggered ability. Stale exile objects never return.
+        """
+        if not self.linked_exiles or self.state.outcome:
+            return ()
+        s = self.state
+        remaining, returning = [], []
+        for link in self.linked_exiles:
+            i = link.target_id
+            if (s.cards[i].is_token or i not in s.zones[Zone.EXILE]
+                    or s.zone_versions[i] != link.target_version):
+                self.emit("linked_exile_expired", **asdict(link),
+                          reason="token" if s.cards[i].is_token else "target_departed_exile")
+                continue
+            if link.source_id not in s.permanents or s.zone_versions[link.source_id] != link.source_version:
+                returning.append(link)
+            else:
+                remaining.append(link)
+        self.linked_exiles = remaining
+        if not returning:
+            return ()
+        # Snapshot pre-entry replacements/attachment choices across all
+        # eligible objects; an entering replacement cannot affect its peers.
+        lore_replacements = self._lore_replacements()
+        entries = []
+        for link in returning:
+            i = link.target_id
+            d, b = s.definition(i), self.behavior(i)
+            if (not self._supported_layout(i) or not set(d.types) <= {"Creature", "Artifact", "Enchantment", "Land"}
+                    or ("Aura" in d.subtypes and b.land_aura is None)):
+                self.request_review((link.source_id, i), "Unsupported duration-exile return")
+                return ()
+            attachment = self._noncast_aura_attachment(i, b.land_aura) if b.land_aura else None
+            if b.land_aura is not None and attachment is None:
+                self.emit("linked_return_failed", **asdict(link), reason="no_legal_aura_attachment")
+                continue
+            entries.append((link, self._entry_tapped(i), attachment))
+        for link, tapped, attachment in entries:
+            i = link.target_id
+            target, version, color = attachment or (None, None, None)
+            s.move(i, Zone.EXILE, Zone.BATTLEFIELD, tapped=tapped,
+                   attached_to=target, attached_to_version=version, chosen_color=color)
+            self.emit("zone_move", instance_id=i, source="exile", destination="battlefield",
+                      zone_version=s.zone_versions[i], reason="linked_return")
+            self.emit("linked_return", **asdict(link), returned_version=s.zone_versions[i])
+            if attachment is not None:
+                self._record_attachment(i, attachment)
+            self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=tapped, is_token=False)
+        ids = tuple(link.target_id for link, _, _ in entries)
+        if ids:
+            self._entry_lore(ids, lore_replacements)
+            self._queue_triggers(RulesEvent("enter", ids), defer=True)
+        return ids
 
     def _exile_enchantment_copy(self, item: StackItem):
         i = item.target_id
@@ -1470,6 +1581,11 @@ class Game:
                 self.request_review((source, i), "Copy of departed object requires last-known information")
             else:
                 self.create_copies(i, 1, source)
+        elif effect.effect == "helvault_exile":
+            self._linked_exile(item)
+        elif effect.effect == "grasp_exile":
+            self.emit("grasp_exile_skipped", source_id=source, item_id=item.item_id,
+                      selected_ids=[], reason="inert_opponents")
         else:
             from .saga_effects import resolve_saga_effect
             if not resolve_saga_effect(self, effect, source, item):
@@ -1479,7 +1595,7 @@ class Game:
         ability = item.effect
         assert ability is not None
         s = self.state
-        if item.target_id is not None and (
+        if item.target_id is not None and ability.effect in TARGETED_EFFECTS and (
                 item.target_id not in self._graveyard_candidates(ability.effect)
                 or s.zone_versions[item.target_id] != item.target_version):
             self.emit("trigger_fizzled", item_id=item.item_id, target_id=item.target_id)
@@ -1618,6 +1734,7 @@ class Game:
                               zone_version=s.zone_versions[i], reason="activation_cost")
                     if i == s.commander_id:
                         self._commander_pending = (Zone.EXILE, s.zone_versions[i])
+                    self._release_linked_exiles()
                 if action.sacrifice_id is not None:
                     victim = action.sacrifice_id
                     self._move_to_graveyard_batch((victim,), {victim: "sacrifice_cost"})
@@ -1756,7 +1873,7 @@ class Game:
         stats = battlefield_characteristics(self)
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
-        return {"schema_version": 12, "checkpoint": "M1-sagas",
+        return {"schema_version": 13, "checkpoint": "M1-linked-exile",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -1778,6 +1895,7 @@ class Game:
                 "combat_enabled": self.combat_enabled,
                 "pending_stack": [asdict(i) for i in self.stack],
                 "waiting_triggers": [asdict(i) for i in self._pending_triggers],
+                "linked_exiles": [asdict(i) for i in self.linked_exiles],
                 "scope": ("strict curated deck, solo unblocked combat metric, no opponents" if self.combat_enabled
                           else "strict curated deck, solo auto-pass stack, combat disabled, no opponents"),
                 "snapshots": self.snapshots, "events": self.events}

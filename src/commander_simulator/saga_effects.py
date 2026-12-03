@@ -1,8 +1,7 @@
 """Authored chapter effects in the four-player inert-opponent scope.
 
 Opponent-facing effects intentionally do not synthesize resources or targets.
-Battle at the Helvault's optional targets are fixed to zero by the solo policy;
-linked exile/return remains outside this engine's supported interaction scope.
+Linked exile targeting and resolution are handled by the engine itself.
 """
 from .characteristics import battlefield_types
 
@@ -60,12 +59,5 @@ def resolve_saga_effect(game, effect, source, item):
         # resolve but cannot change represented state.
         game.emit("opponent_scope_noop", source_id=source, item_id=item.item_id,
                   effect=effect.effect, reason="inert_opponents_no_tracked_resources")
-        return True
-    if effect.effect == "helvault_exile":
-        # Zero targets is legal; this policy is established at stack placement
-        # and never changed at resolution. No own-card blink choice is offered
-        # until a linked duration-exile subsystem is implemented.
-        game.emit("helvault_exile_skipped", source_id=source, item_id=item.item_id,
-                  selected_ids=[], reason="zero_target_goldfish_policy")
         return True
     return False

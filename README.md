@@ -67,3 +67,7 @@ Mirari's Wake adds land-output-dependent mana bonuses and an anthem; Nyxborn Beh
 ## M1 checkpoint O — Saga chapters
 
 Four reviewed Saga handlers support entry and turn-based lore counters, simultaneous chapter triggers, final chapter sacrifice, fresh lore on reentry and copies, mixed token batches, and legendary keyword-bearing tokens. Replay schema v12 records chapter and lore events. See [checkpoint O](docs/DEVELOPMENT.md#m1-checkpoint-o--saga-chapters). Historical coverage is 77/100 physical cards; 23 remain gated. Opponent-dependent chapters and Helvault linked exile are explicitly constrained to the inert-opponent goldfish scope.
+
+## M1 checkpoint P — linked duration exile
+
+Battle at the Helvault can now choose a legal own permanent and track its exile until the original Saga object leaves. Grasp of Fate and Cast Out are authored for the inert-opponent solo scope; Cast Out adds fixed colored cycling. Replay schema v13 records live exile links and departure/return events. See [checkpoint P](docs/DEVELOPMENT.md#m1-checkpoint-p--linked-duration-exile). Historical coverage is 78/100 physical cards; 22 remain gated. Opponent ownership/targets, flash response windows and Oubliette phasing remain unsupported.

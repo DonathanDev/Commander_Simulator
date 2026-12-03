@@ -138,7 +138,7 @@ class EffectSpec:
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
                                "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
                                "opponent_nonland_destroy", "opponent_sacrifice_creature_planeswalker", "opponent_discard",
-                               "return_creature_planeswalker_battlefield", "helvault_exile"):
+                               "return_creature_planeswalker_battlefield", "helvault_exile", "grasp_exile", "opponent_nonland_exile"):
             raise ValueError("Unsupported effect")
         if (self.effect == "add_named_counters") != (self.counter_name is not None):
             raise ValueError("Named counter effect requires a counter name")
@@ -250,6 +250,7 @@ class Behavior:
     menace: bool = False
     deathtouch: bool = False
     saga_chapters: tuple[TriggerSpec, ...] = ()
+    cycling_cost: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.saga_chapters, tuple) or len(self.saga_chapters) > 10
@@ -268,6 +269,10 @@ class Behavior:
             raise ValueError("Invalid activation specification")
         if self.land_entry is not None and (not isinstance(self.land_entry, LandEntrySpec) or self.enters_tapped):
             raise ValueError("Conditional land entry cannot combine with unconditional tapped entry")
+        if self.cycling_cost is not None:
+            if not isinstance(self.cycling_cost, str) or self.cycling_generic:
+                raise ValueError("Use a single fixed cycling cost")
+            ManaCost.parse(self.cycling_cost)
         if type(self.cycling_generic) is not int or not 0 <= self.cycling_generic <= 10:
             raise ValueError("Invalid cycling cost")
         if type(self.extra_land_plays) is not int or not 0 <= self.extra_land_plays <= 10:

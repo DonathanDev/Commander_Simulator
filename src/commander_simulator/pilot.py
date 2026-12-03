@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v9"
+    name = "development-v10"
 
     def choose(self, game, actions):
         if not actions:
@@ -41,6 +41,9 @@ class DevelopmentPilot:
                     return -1
                 return 50
             if action.kind == "cycle":
+                if not d.is_land:
+                    # In solo scope this removal spell has no valid target.
+                    return 65 if any(t.effect == "opponent_nonland_exile" for t in b.triggers) else 20
                 from .game_state import Zone
                 hand_lands = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
                 board_lands = sum(game.state.definition(i).is_land for i in game.state.permanents)
@@ -131,6 +134,11 @@ class DevelopmentPilot:
             creatures = len(battlefield_characteristics(game))
             return int(creatures > 0 and creatures * counter_multiplier >= 2 * multiplier)
         return 0
+
+    def choose_linked_exile_target(self, game, item, candidates):
+        # In the absence of pressure, preserve our development pieces.
+        # Custom pilots can choose a legal own permanent to blink later.
+        return None
 
     def choose_populate(self, game, candidates):
         # Prefer a copyable engine over a vanilla creature, then stable ID.

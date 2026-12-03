@@ -85,6 +85,10 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
             TriggerSpec("saga_chapter", "opponent_sacrifice_creature_planeswalker"),
             TriggerSpec("saga_chapter", "opponent_discard"),
             TriggerSpec("saga_chapter", "return_creature_planeswalker_battlefield"))),
+        "Grasp of Fate": Behavior(copyable=True, triggers=(
+            TriggerSpec("self_enter", "grasp_exile"),)),
+        "Cast Out": Behavior(copyable=True, cycling_cost="{W}", triggers=(
+            TriggerSpec("self_enter", "opponent_nonland_exile"),)),
         "Mirari's Wake": Behavior(land_mana_echo=True, anthems=(AnthemSpec(1, 1),), copyable=True),
         "Nyxborn Behemoth": Behavior(reduce_by_noncreature_enchantment_mv=True, trample=True,
             activation=ActivationSpec("{1}{G}", "self_indestructible", sacrifice_other_enchantment=True),
