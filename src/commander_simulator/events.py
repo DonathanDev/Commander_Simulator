@@ -33,3 +33,13 @@ class LinkedExile:
     source_version: int
     target_id: str
     target_version: int
+
+
+@dataclass(frozen=True)
+class DelayedExile:
+    """A one-shot next-end-step trigger linked to the returned object."""
+    source_id: str
+    source_version: int
+    target_id: str
+    target_version: int
+    due_turn: int

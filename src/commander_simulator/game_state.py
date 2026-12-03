@@ -48,6 +48,7 @@ class PermanentState:
     entered_timestamp: int = 0
     temporary_animation: TemporaryAnimation | None = None
     temporary_keywords: tuple[str, ...] = ()
+    whip_reanimated: bool = False
 
 
 def _valid_attachment_fields(target: str | None, version: int | None,
@@ -128,10 +129,12 @@ class GameState:
     def move(self, instance_id: str, source: Zone, destination: Zone,
              *, tapped: bool = False, attached_to: str | None = None,
              attached_to_version: int | None = None,
-             chosen_color: str | None = None) -> None:
+             chosen_color: str | None = None, whip_reanimated: bool = False) -> None:
         if (source not in self.zones or destination not in self.zones
                 or source == destination or instance_id not in self.zones[source]):
             raise ValueError("Invalid zone transition")
+        if type(whip_reanimated) is not bool or (whip_reanimated and destination != Zone.BATTLEFIELD):
+            raise ValueError("Invalid Whip entry flag")
         if not _valid_attachment_fields(attached_to, attached_to_version, chosen_color):
             raise ValueError("Invalid attachment metadata")
         if destination != Zone.BATTLEFIELD and any(
@@ -150,7 +153,7 @@ class GameState:
             self.permanents[instance_id] = PermanentState(
                 self.turn, tapped, attached_to=attached_to,
                 attached_to_version=attached_to_version, chosen_color=chosen_color,
-                entered_timestamp=self.next_timestamp())
+                entered_timestamp=self.next_timestamp(), whip_reanimated=whip_reanimated)
         self.zone_versions[instance_id] += 1
         self.assert_invariants()
 
@@ -200,6 +203,7 @@ class GameState:
                or (p.temporary_animation is not None and (
                    not isinstance(p.temporary_animation, TemporaryAnimation)
                    or not p.entered_timestamp <= p.temporary_animation.timestamp <= self.timestamp))
+               or type(p.whip_reanimated) is not bool
                or not isinstance(p.temporary_keywords, tuple) or not set(p.temporary_keywords) <= set(KEYWORDS)
                for p in self.permanents.values()):
             raise AssertionError("Invalid continuous-effect metadata")

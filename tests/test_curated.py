@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 72)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 78)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -574,7 +574,7 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],14)
+        self.assertEqual(a["schema_version"],15)
 
     def test_actual_protection_hybrid_equipment_and_tutor(self):
         from commander_simulator.characteristics import battlefield_keywords
@@ -617,3 +617,69 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertTrue(g.can_target(aur))
         g._cleanup_effects()
         self.assertNotIn("indestructible", battlefield_keywords(g)[forest])
+
+    def test_actual_defensive_cards_and_whip(self):
+        from commander_simulator.characteristics import battlefield_keywords
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Whip of Erebos", "Courser of Kruphix", "Doomwake Giant",
+                 "Authority of the Consuls", "Ghostly Prison", "Sphere of Safety", "Forest")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()))
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42,
+                 fixed_order=main, combat=True)
+        g.state.turn = 5
+        g.enter_phase(Phase.MAIN1)
+        whip, courser, doomwake, authority, prison, sphere, forest = g.state.zones[Zone.HAND]
+        for i in (whip, authority, prison, sphere, doomwake):
+            g.move_card(i, Zone.HAND, Zone.BATTLEFIELD)
+            g.resolve_stack()
+        self.assertEqual(g.state.life, 40)
+        self.assertFalse(g.state.permanents[doomwake].tapped)
+        self.assertTrue(g.opponent_entry_tapped(("Creature","Enchantment")))
+        self.assertFalse(g.opponent_entry_tapped(("Land",)))
+        self.assertEqual(g.opponent_attack_tax(), 7)
+        self.assertEqual(g.opponent_attack_tax(planeswalker=True), 5)
+        self.assertIn("lifelink", battlefield_keywords(g)[doomwake])
+        g.move_card(courser, Zone.HAND, Zone.GRAVEYARD)
+        g.state.mana_pool = mana("B","B","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == whip and a.target_id == courser),
+                  pilot=DevelopmentPilot())
+        self.assertTrue({"haste", "lifelink"} <= battlefield_keywords(g)[courser])
+        self.assertEqual(g.revealed_library_top(), g.state.zones[Zone.LIBRARY][0])
+        top = g.revealed_library_top()
+        g.execute(next(a for a in g.legal_actions() if a.kind == "land" and a.instance_id == top),
+                  pilot=DevelopmentPilot())
+        self.assertEqual(g.state.life, 41)
+        self.assertEqual(g.opponent_attack_tax(), 8)
+        self.assertEqual(len([e for e in g.events if e["kind"] == "opponent_team_minus_pt"]), 2)
+        self.assertTrue(all(e["affected_ids"] == [] for e in g.events if e["kind"] == "opponent_team_minus_pt"))
+        g.enter_phase(Phase.END)
+        self.assertIn(courser, g.state.zones[Zone.EXILE])
+        self.assertIsNone(g.revealed_library_top())
+        self.assertEqual(g.opponent_attack_tax(), 7)
+
+    def test_actual_stackable_taxes_and_constellation(self):
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Ghostly Prison", "Sphere of Safety", "Doomwake Giant", "Authority of the Consuls",
+                 "Doubling Season", "Forest", "Plains")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main,(COMMANDER,),()),c.catalog,c.behaviors, 9,fixed_order=main)
+        prison,sphere,doomwake,authority,doubler,forest,plains = g.state.zones[Zone.HAND]
+        for i in (prison,sphere,doomwake,authority,doubler):
+            g.move_card(i,Zone.HAND,Zone.BATTLEFIELD)
+            g.resolve_stack()
+        # Two copies of each permanent are created by Doubling Season.
+        g.create_copies(prison,1,prison)
+        g.resolve_stack()
+        g.create_copies(sphere,1,sphere)
+        g.resolve_stack()
+        self.assertEqual(g.opponent_attack_tax(), 6 + 3*9)
+        self.assertEqual(g.opponent_attack_tax(planeswalker=True), 3*9)
+        self.assertEqual(g.state.life,40)
+        self.assertEqual(len([e for e in g.events if e["kind"] == "opponent_team_minus_pt"]), 7)
+        g.move_card(authority, Zone.BATTLEFIELD, Zone.GRAVEYARD)
+        g.resolve_stack()
+        self.assertFalse(g.opponent_entry_tapped(("Creature",)))
+        self.assertEqual(g.opponent_attack_tax(),6+3*8)

@@ -107,9 +107,10 @@ class ActivationSpec:
         if (any(type(v) is not bool for v in (self.tap_source,self.exile_source,
                 self.sacrifice_other_enchantment,self.sacrifice_source))
                 or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land",
-                                       "self_indestructible", "tutor_enchantment_top", "equip"}
+                                       "self_indestructible", "tutor_enchantment_top", "equip", "whip_reanimate"}
                 or self.sacrifice_other_enchantment != (self.effect == "self_indestructible")
                 or self.sacrifice_source != (self.effect == "tutor_enchantment_top")
+                or (self.effect == "whip_reanimate" and not self.tap_source)
                 or (self.tap_source or self.exile_source if self.effect in
                     {"animate_land","self_indestructible","tutor_enchantment_top","equip"}
                     else self.tap_source == self.exile_source)):
@@ -142,7 +143,7 @@ class EffectSpec:
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
                                "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
                                "opponent_nonland_destroy", "opponent_sacrifice_creature_planeswalker", "opponent_discard",
-                               "return_creature_planeswalker_battlefield", "helvault_exile", "grasp_exile", "opponent_nonland_exile", "team_hexproof_indestructible"):
+                               "return_creature_planeswalker_battlefield", "helvault_exile", "grasp_exile", "opponent_nonland_exile", "team_hexproof_indestructible", "opponent_team_minus_pt", "whip_delayed_exile"):
             raise ValueError("Unsupported effect")
         if (self.effect == "add_named_counters") != (self.counter_name is not None):
             raise ValueError("Named counter effect requires a counter name")
@@ -185,7 +186,7 @@ class TriggerSpec:
             raise ValueError("Trigger flags must be boolean")
         if self.event in ("self_enter", "self_attack", "self_dies", "self_upkeep", "self_first_main") and self.other_only:
             raise ValueError("Self-entry trigger cannot exclude itself")
-        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies", "self_upkeep", "self_first_main", "graveyard_from_battlefield", "saga_chapter"):
+        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies", "self_upkeep", "self_first_main", "graveyard_from_battlefield", "saga_chapter", "opponent_creature_enter", "self_end"):
             raise ValueError("Unsupported trigger event")
         if self.event == "saga_chapter" and (self.subject_type is not None or self.other_only or self.nontoken_only or self.once_each_turn):
             raise ValueError("Saga chapter has no separate subject filter")
@@ -262,8 +263,14 @@ class Behavior:
     hexproof_other_permanents: bool = False
     equipment_keywords: tuple[str, ...] = ()
     equip_cost: str | None = None
+    play_lands_from_top: bool = False
+    opponent_creatures_enter_tapped: bool = False
+    attack_tax: int = 0
+    attack_tax_enchantments: bool = False
 
     def __post_init__(self):
+        if type(self.attack_tax) is not int or not 0 <= self.attack_tax <= 10:
+            raise ValueError("Invalid attack tax")
         if (not isinstance(self.saga_chapters, tuple) or len(self.saga_chapters) > 10
                 or any(not isinstance(t, TriggerSpec) or t.event != "saga_chapter" for t in self.saga_chapters)
                 or any(isinstance(t, TriggerSpec) and t.event == "saga_chapter" for t in self.triggers)):
@@ -303,7 +310,8 @@ class Behavior:
                                               self.indestructible, self.trample, self.flying, self.menace, self.deathtouch, self.land_mana_echo,
                                               self.reduce_by_noncreature_enchantment_mv, self.shroud, self.hexproof,
                                               self.shroud_other_enchantments, self.shroud_enchanted_creatures,
-                                              self.hexproof_other_permanents)):
+                                              self.hexproof_other_permanents, self.play_lands_from_top,
+                                              self.opponent_creatures_enter_tapped, self.attack_tax_enchantments)):
             raise ValueError("Invalid keyword flag")
         if not isinstance(self.anthems, tuple) or any(not isinstance(a, AnthemSpec) for a in self.anthems):
             raise ValueError("Invalid anthem specification")

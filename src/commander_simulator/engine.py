@@ -4,8 +4,8 @@ from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
 import random
-from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec, ActivationSpec
-from .events import RulesEvent, StackItem, LinkedExile
+from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec, ActivationSpec, TriggerSpec
+from .events import RulesEvent, StackItem, LinkedExile, DelayedExile
 from .characteristics import (battlefield_characteristics, battlefield_types, battlefield_supertypes,
                               battlefield_subtypes, TemporaryAnimation, battlefield_keywords)
 from .cards import CardCatalog, CardDefinition, Coverage
@@ -22,6 +22,7 @@ class Action:
     target_id: str | None = None
     chosen_color: str | None = None
     sacrifice_id: str | None = None
+    land_from_library: bool = False
 
 class UnsupportedCardError(ValueError):
     """Structured preflight failure; safe to hand to a separate reviewer."""
@@ -93,7 +94,9 @@ class Game:
                         or b.animation or b.pt_count_subtype or b.uncounterable_types
                         or b.land_mana_echo or b.trample or b.flying or b.menace or b.deathtouch or b.saga_chapters
                         or b.shroud or b.hexproof or b.shroud_other_enchantments or b.shroud_enchanted_creatures
-                        or b.hexproof_other_permanents or b.equip_cost is not None):
+                        or b.hexproof_other_permanents or b.equip_cost is not None
+                        or b.play_lands_from_top or b.opponent_creatures_enter_tapped
+                        or b.attack_tax or b.attack_tax_enchantments):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -134,6 +137,7 @@ class Game:
         self.events = []
         self.stack: list[StackItem] = []
         self.linked_exiles: list[LinkedExile] = []
+        self.delayed_exiles: list[DelayedExile] = []
         self.combat_enabled = combat
         self._combat_turn = -1
         self._commander_pending: tuple[Zone, int] | None = None
@@ -148,6 +152,7 @@ class Game:
         self._next_token = 0
         self._pilot = None
         self.snapshots = []
+        self._last_library_reveal: tuple[bool, str | None, int | None] = (False, None, None)
         self.state.assert_invariants()
         self.emit("opening", hand=list(hand), attempts=[list(a) for a in attempts],
                   bottomed=list(bottomed), fixed_order=fixed_order is not None)
@@ -172,6 +177,7 @@ class Game:
                            "state": self.snapshot(), "pending_stack": [asdict(i) for i in self.stack],
                            "waiting_triggers": [asdict(i) for i in self._pending_triggers],
                            "linked_exiles": [asdict(i) for i in self.linked_exiles],
+                           "delayed_exiles": [asdict(i) for i in self.delayed_exiles],
                            "resolving_item": asdict(self._current_item) if self._current_item else None,
                            "zones": {z.value: list(ids) for z, ids in self.state.zones.items()},
                            "permanents": [{"instance_id": i, "name": self.state.definition(i).name,
@@ -201,6 +207,35 @@ class Game:
                 self._advance_sagas()
             self._queue_triggers(RulesEvent(event, tuple(self.state.permanents)), defer=True)
             self.resolve_stack()
+        elif phase == Phase.END and not self.state.outcome:
+            self._queue_delayed_exiles()
+            self.resolve_stack()
+
+    def _queue_delayed_exiles(self):
+        due = tuple(x for x in self.delayed_exiles if x.due_turn <= self.state.turn)
+        for link in due:
+            if len(self._pending_triggers) + len(self.stack) >= self.stack_limit:
+                self._cap("stack_cap", limit=self.stack_limit, stage="delayed_exile")
+                return
+            self.delayed_exiles.remove(link)
+            item = StackItem(self._next_item, "trigger", link.source_id, link.target_id,
+                             "self_end", TriggerSpec("self_end", "whip_delayed_exile"),
+                             link.source_version, link.target_version)
+            self._next_item += 1
+            self._pending_triggers.append(item)
+            self.emit("delayed_exile_trigger", item_id=item.item_id, **asdict(link))
+
+    def opponent_entry_tapped(self, types):
+        """Static query for a future opponent entry; no opponent permanents created."""
+        return "Creature" in types and any(self.behavior(i).opponent_creatures_enter_tapped
+                                           for i in self.state.permanents)
+
+    def opponent_attack_tax(self, *, planeswalker=False):
+        """Current generic mana tax per opposing attacker at this player/planeswalker."""
+        enchantments = sum("Enchantment" in t for t in battlefield_types(self).values())
+        return sum((0 if planeswalker else self.behavior(i).attack_tax)
+                   + (enchantments if self.behavior(i).attack_tax_enchantments else 0)
+                   for i in self.state.permanents)
 
     def draw(self, *, extra: bool = False, source: str | None = None):
         s = self.state
@@ -214,11 +249,36 @@ class Game:
                 s.outcome = "deck_out"
                 self.emit("deck_out")
             return
+        # Draws occur one at a time, including multi-card instructions (CR 121.2).
+        self._observe_revealed_library_top()
         instance = s.zones[Zone.LIBRARY][0]
         s.move(instance, Zone.LIBRARY, Zone.HAND)
         s.extra_draws += int(extra)
         self.emit("draw", instance_id=instance, name=s.definition(instance).name,
                   extra=extra, source_id=source)
+        self._observe_revealed_library_top()
+
+    def _library_reveal_active(self) -> bool:
+        return any(self.behavior(i).play_lands_from_top for i in self.state.permanents)
+
+    def revealed_library_top(self) -> str | None:
+        """The publicly revealed top card, never a peek into a hidden library."""
+        library = self.state.zones[Zone.LIBRARY]
+        return library[0] if library and self._library_reveal_active() else None
+
+    def _observe_revealed_library_top(self, *, force: bool = False):
+        """Emit a changed reveal at a stable rules point, not during a special action."""
+        s = self.state
+        active = self._library_reveal_active()
+        library = s.zones[Zone.LIBRARY]
+        top = library[0] if active and library else None
+        version = s.zone_versions[top] if top is not None else None
+        current = (active, top, version)
+        if current != self._last_library_reveal or (force and active):
+            self._last_library_reveal = current
+            self.emit("library_top_reveal", active=active, instance_id=top,
+                      name=s.definition(top).name if top is not None else None,
+                      zone_version=version)
 
     def land_play_limit(self) -> int:
         return 1 + sum(self.behavior(i).extra_land_plays for i in self.state.permanents)
@@ -380,6 +440,9 @@ class Game:
         all_types = self._all_basic_types_active()
         effective = battlefield_characteristics(self)
         keywords = battlefield_keywords(self, stats=effective)
+        top = self.revealed_library_top()
+        if top is not None and s.lands_played < land_limit and s.definition(top).is_land:
+            actions.append(Action("land", top, land_from_library=True))
         for i in s.zones[Zone.HAND] + s.zones[Zone.COMMAND]:
             d = s.definition(i)
             behavior = self.behavior(i)
@@ -553,8 +616,10 @@ class Game:
         """Perform supported state checks before collecting waiting triggers."""
         if self.state.outcome:
             return
+        self._observe_revealed_library_top()
         self._release_linked_exiles()
         self._state_based_actions()
+        self._observe_revealed_library_top()
         if self.state.outcome:
             return
         if self._draw_failed:
@@ -636,21 +701,27 @@ class Game:
         """Capture dies listeners before any of the simultaneous departures."""
         s = self.state
         effective = battlefield_types(self)
-        creatures = tuple(i for i in victims if "Creature" in effective[i])
+        # Replacement effects alter the destination BEFORE leaves/dies discovery.
+        graveyard = tuple(i for i in victims if not s.permanents[i].whip_reanimated)
+        graveyard_ids = set(graveyard)
+        creatures = tuple(i for i in graveyard if "Creature" in effective[i])
         creature_ids = set(creatures)
         if creatures:
             self._queue_triggers(RulesEvent("dies", creatures), defer=True)
-        self._queue_triggers(RulesEvent("graveyard_from_battlefield", victims), defer=True)
+        self._queue_triggers(RulesEvent("graveyard_from_battlefield", graveyard), defer=True)
         if s.outcome:
             return
         for i in victims:
-            s.move(i, Zone.BATTLEFIELD, Zone.GRAVEYARD)
-            self.emit("zone_move", instance_id=i, source="battlefield", destination="graveyard",
+            destination = Zone.GRAVEYARD if i in graveyard_ids else Zone.EXILE
+            if destination == Zone.EXILE:
+                self.emit("whip_exile_replacement", instance_id=i, intended_destination="graveyard")
+            s.move(i, Zone.BATTLEFIELD, destination)
+            self.emit("zone_move", instance_id=i, source="battlefield", destination=destination.value,
                       zone_version=s.zone_versions[i], reason=reasons[i])
             if i in creature_ids:
                 self.emit("dies", instance_id=i, reason=reasons[i])
             if i == s.commander_id:
-                self._commander_pending = (Zone.GRAVEYARD, s.zone_versions[i])
+                self._commander_pending = (destination, s.zone_versions[i])
         if not defer_linked_returns:
             self._release_linked_exiles()
 
@@ -885,6 +956,7 @@ class Game:
         if selected is not None:
             library.insert(0, selected)
         self.emit("tutor_enchantment_top", source_id=source, selected_id=selected)
+        self._observe_revealed_library_top(force=True)
 
     def spell_is_uncounterable(self, instance_id: str) -> bool:
         """Current static protection, not a general counterspell implementation."""
@@ -1041,7 +1113,8 @@ class Game:
                   count=count, required=spec.basic_count, forced_tapped=force_tapped)
         return force_tapped or count < spec.basic_count
 
-    def _enter(self, instance: str, source: Zone, *, force_tapped: bool = False, land_play: bool = False):
+    def _enter(self, instance: str, source: Zone, *, force_tapped: bool = False, land_play: bool = False,
+               whip_item: StackItem | None = None):
         s = self.state
         tapped = self._entry_tapped(instance, force_tapped=force_tapped)
         if land_play:
@@ -1054,7 +1127,13 @@ class Game:
         target, version, color = attachment or (None, None, None)
         lore_replacements = self._lore_replacements()
         s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped,
-               attached_to=target, attached_to_version=version, chosen_color=color)
+               attached_to=target, attached_to_version=version, chosen_color=color,
+               whip_reanimated=whip_item is not None)
+        if whip_item is not None:
+            link = DelayedExile(whip_item.source_id, whip_item.source_version, instance,
+                                s.zone_versions[instance], s.turn)
+            self.delayed_exiles.append(link)
+            self.emit("whip_reanimate", **asdict(link))
         if attachment is not None:
             self._record_attachment(instance, attachment)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
@@ -1230,6 +1309,7 @@ class Game:
         return tuple(i for i in s.zones[Zone.GRAVEYARD]
                      if not s.cards[i].is_token and (
                          effect == "return_graveyard_hand" or
+                         (effect == "whip_reanimate" and "Creature" in s.definition(i).types) or
                          (effect == "return_creature_enchantment_hand" and
                           bool({"Creature", "Enchantment"} & set(s.definition(i).types))) or
                          (effect == "return_creature_planeswalker_battlefield" and
@@ -1246,6 +1326,10 @@ class Game:
         if (source not in s.zones or destination not in s.zones
                 or source == destination or instance_id not in s.zones[source]):
             raise ValueError("Invalid zone transition")
+        if (source == Zone.BATTLEFIELD and destination not in (Zone.GRAVEYARD, Zone.EXILE)
+                and s.permanents[instance_id].whip_reanimated):
+            self.emit("whip_exile_replacement", instance_id=instance_id, intended_destination=destination.value)
+            destination = Zone.EXILE
         if (source in (Zone.COMMAND, Zone.RESOLVING) or destination in (Zone.COMMAND, Zone.RESOLVING)
                 or (instance_id == s.commander_id and destination not in (Zone.GRAVEYARD, Zone.EXILE, Zone.BATTLEFIELD))):
             self.request_review((instance_id,), "Commander or stack zone movement outside supported casting")
@@ -1431,6 +1515,7 @@ class Game:
         # Even a qualified search that finds nothing must shuffle.
         self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
         self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
+        self._observe_revealed_library_top(force=True)
 
     def _return_distinct_permanents(self, source: str):
         """Non-targeting, simultaneous return of distinct-name permanents.
@@ -1499,6 +1584,7 @@ class Game:
             self.emit("mill", source_id=source, instance_id=i)
             if s.outcome:
                 break
+        self._observe_revealed_library_top()
         return tuple(i for i in milled if i in s.zones[Zone.GRAVEYARD])
 
     def _return_graveyard(self, effect: str, item: StackItem):
@@ -1509,7 +1595,9 @@ class Game:
         if (i not in self._graveyard_candidates(effect) or s.zone_versions[i] != item.target_version):
             self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
             return
-        if effect in ("return_enchantment_battlefield", "return_creature_planeswalker_battlefield"):
+        if effect == "whip_reanimate":
+            self._enter(i, Zone.GRAVEYARD, whip_item=item)
+        elif effect in ("return_enchantment_battlefield", "return_creature_planeswalker_battlefield"):
             self.move_card(i, Zone.GRAVEYARD, Zone.BATTLEFIELD)
             if not s.outcome and i in s.permanents:
                 self.emit("return_graveyard_battlefield", source_id=item.source_id, target_id=i)
@@ -1519,6 +1607,7 @@ class Game:
                 s.zones[Zone.LIBRARY].remove(i)
                 s.zones[Zone.LIBRARY].insert(0, i)
                 self.emit("return_library_top", source_id=item.source_id, target_id=i)
+                self._observe_revealed_library_top()
         else:
             self.move_card(i, Zone.GRAVEYARD, Zone.HAND)
             if not s.outcome:
@@ -1531,6 +1620,15 @@ class Game:
                 self.draw(extra=True, source=source)
                 if s.outcome:
                     break
+        elif effect.effect == "opponent_team_minus_pt":
+            self.emit("opponent_team_minus_pt", source_id=source, amount=effect.amount,
+                      affected_ids=[], reason="inert_opponents")
+        elif effect.effect == "whip_delayed_exile":
+            target = item.subject_id
+            matched = target in s.permanents and s.zone_versions[target] == item.subject_version
+            if matched:
+                self.move_card(target, Zone.BATTLEFIELD, Zone.EXILE)
+            self.emit("whip_delayed_exile", instance_id=target, matched=matched)
         elif effect.effect == "return_distinct_permanents":
             self._return_distinct_permanents(source)
         elif effect.effect == "search_land":
@@ -1548,6 +1646,7 @@ class Game:
                 self.emit("scry", source_id=source, looked_id=top, bottom=bottom)
             else:
                 self.emit("scry", source_id=source, looked_id=None, bottom=False)
+            self._observe_revealed_library_top()
         elif effect.effect == "return_land_hand":
             candidates = tuple(i for i in s.permanents if s.definition(i).is_land)
             if candidates:
@@ -1598,6 +1697,7 @@ class Game:
             self.emit("search_graveyard", source_id=source, selected_id=selected)
             self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
             self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
+            self._observe_revealed_library_top(force=True)
         elif effect.effect == "discard":
             for _ in range(min(effect.amount, len(s.zones[Zone.HAND]))):
                 choose = getattr(self._pilot, "discard", None)
@@ -1789,10 +1889,13 @@ class Game:
         if not self._supported_layout(i) or ("Aura" in d.subtypes and self.behavior(i).land_aura is None):
             self.request_review((i,), "Unsupported card layout or Aura targeting")
             return
-        self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason)
         if action.kind == "land":
-            self._enter(i, Zone.HAND, land_play=True)
+            source = Zone.LIBRARY if action.land_from_library else Zone.HAND
+            self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason,
+                      origin=source.value)
+            self._enter(i, source, land_play=True)
         else:
+            self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason)
             payment = action.payment
             assert payment is not None
             source = Zone.COMMAND if i in s.zones[Zone.COMMAND] else Zone.HAND
@@ -1868,6 +1971,9 @@ class Game:
                 "permanents": len(definitions),
                 "enchantments": sum("Enchantment" in d.types for d in definitions),
                 "creatures": sum("Creature" in t for t in battlefield_types(self).values()),
+                "opponent_attack_tax": self.opponent_attack_tax(),
+                "opponent_creature_entry_tapped": self.opponent_entry_tapped(("Creature",)),
+                "revealed_library_top": self.revealed_library_top(),
                 "draw_engines": sum(any(any(e.effect == "draw" for e in a.effects()) and a.event != "self_enter"
                                         for a in self.behavior(i).triggered_abilities())
                                     for i in s.zones[Zone.BATTLEFIELD]),
@@ -1950,7 +2056,7 @@ class Game:
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
         keywords = battlefield_keywords(self, stats=stats)
-        return {"schema_version": 14, "checkpoint": "M1-protection",
+        return {"schema_version": 15, "checkpoint": "M1-reanimation",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -1972,6 +2078,7 @@ class Game:
                 "pending_stack": [asdict(i) for i in self.stack],
                 "waiting_triggers": [asdict(i) for i in self._pending_triggers],
                 "linked_exiles": [asdict(i) for i in self.linked_exiles],
+                "delayed_exiles": [asdict(i) for i in self.delayed_exiles],
                 "scope": ("strict curated deck, solo unblocked combat metric, no opponents" if self.combat_enabled
                           else "strict curated deck, solo auto-pass stack, combat disabled, no opponents"),
                 "snapshots": self.snapshots, "events": self.events}

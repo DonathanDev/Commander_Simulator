@@ -174,6 +174,8 @@ def _extra_keyword_grants(game, types):
             if hexproof > int(b.hexproof_other_permanents):
                 grants.setdefault(i,set()).add("hexproof")
     for i,p in s.permanents.items():
+        if getattr(p, "whip_reanimated", False):
+            grants.setdefault(i, set()).add("haste")
         b=game.behavior(i)
         target=p.attached_to
         if (target not in types or "Creature" not in types[target]

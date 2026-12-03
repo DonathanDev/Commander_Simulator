@@ -75,3 +75,7 @@ Battle at the Helvault can now choose a legal own permanent and track its exile 
 ## M1 checkpoint Q — protection, hybrid mana and Equipment
 
 Five additional reviewed handlers implement Greater Auramancy, Sterling Grove, Privileged Position, Heroic Intervention and Lightning Greaves. Shroud and hexproof distinguish own versus opposing targeting, Equipment uses fresh zone-object identity, and fixed two-color hybrid costs retain their alternative colored requirements. Replay schema v14 exposes keywords on all permanents. See [checkpoint Q](docs/DEVELOPMENT.md#m1-checkpoint-q--protection-hybrid-mana-and-equipment). Historical coverage is 83/100 physical cards; 17 remain gated. No opponent response windows or simulated defensive threat decisions yet.
+
+## M1 checkpoint R — reanimation, library access and defensive mechanics
+
+Six additional reviewed handlers cover Whip of Erebos, Courser of Kruphix, Doomwake Giant, Authority of the Consuls, Ghostly Prison and Sphere of Safety. Replay schema v15 records object-specific exile replacement and next-end-step triggers, revealed library information and static defensive queries. See [checkpoint R](docs/DEVELOPMENT.md#m1-checkpoint-r--reanimation-library-access-and-defensive-mechanics). Historical coverage is 89/100 physical cards; 11 remain gated. The four-player solo scope still represents opponents as inert: defensive queries do not simulate opposing creatures, attacks, or damage.

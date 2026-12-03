@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v11"
+    name = "development-v12"
 
     def choose(self, game, actions):
         if not actions:
@@ -32,6 +32,22 @@ class DevelopmentPilot:
                     if current and current.entered_turn == game.state.turn and not current.tapped:
                         return -1
                     return 45
+                if spec.effect == "whip_reanimate":
+                    from .game_state import Phase
+                    card = game.state.definition(action.target_id)
+                    handler = game.behavior(action.target_id)
+                    direct = any(t.event in ("self_enter", "enter") and
+                                 any(e.effect not in ("opponent_team_minus_pt",) for e in t.effects())
+                                 for t in handler.triggered_abilities())
+                    # A temporary creature is worth less than a permanent engine.
+                    # Avoid losing an enchantment from the graveyard for weak damage.
+                    power = int(card.power) if card.power and card.power.isdigit() else 0
+                    combat_value = power if game.combat_enabled and game.state.phase == Phase.MAIN1 else 0
+                    if direct:
+                        return 49 + min(combat_value, 5)
+                    if combat_value >= 4:
+                        return 44 + min(combat_value, 8)
+                    return -1
                 if spec.sacrifice_source:
                     return 50 if game.snapshot()["draw_engines"] == 0 else -1
                 if b.activation.sacrifice_other_enchantment:
@@ -85,7 +101,7 @@ class DevelopmentPilot:
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
             if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
-                    or b.extra_land_plays or b.all_basic_land_types or b.land_mana_echo
+                    or b.extra_land_plays or b.all_basic_land_types or b.land_mana_echo or b.play_lands_from_top
                     or any(e.effect == "search_land" for e in b.resolve_effects)
                     or any(e.effect == "search_land" for t in b.triggered_abilities() for e in t.effects())):
                 return 70
@@ -96,6 +112,7 @@ class DevelopmentPilot:
             or game.behavior(a.instance_id).cycling_generic
             or game.behavior(a.instance_id).triggers) for a in actions)
         deficit = self._color_needs(game) if advanced or any(a.chosen_color for a in actions) else (0,) * 5
+        revealed_top = game.revealed_library_top()
         def order(action):
             # Prefer a land that will still be untapped after paying for
             # its Aura, and a chosen color that helps current hand spells.
@@ -111,12 +128,17 @@ class DevelopmentPilot:
                 tapped = game.state.permanents[action.target_id].tapped or action.target_id in paid
                 color_value = deficit[SYMBOLS.index(action.chosen_color)] if action.chosen_color else 0
                 return -score(action), int(tapped), -color_value, action.instance_id, action.target_id, action.chosen_color or ""
-            if advanced and action.kind == "land":
-                d, b = game.state.definition(action.instance_id), game.behavior(action.instance_id)
-                options = b.mana_options + tuple(mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5])
-                                                   if t in d.subtypes)
-                coverage = sum(deficit[n] for n in range(5) if any(v[n] for v in options))
-                return -score(action), 0, -coverage, action.instance_id, "", ""
+            if action.kind == "land":
+                coverage = 0
+                if advanced:
+                    d, b = game.state.definition(action.instance_id), game.behavior(action.instance_id)
+                    options = b.mana_options + tuple(mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5])
+                                                       if t in d.subtypes)
+                    coverage = sum(deficit[n] for n in range(5) if any(v[n] for v in options))
+                # When the land score and coverage tie, conserve the card in
+                # hand by playing a legally visible land from the library.
+                land_order = ("0:" if action.instance_id == revealed_top else "1:") + action.instance_id
+                return -score(action), 0, -coverage, land_order, "", ""
             return -score(action), 0, 0, action.instance_id, "", ""
         best = min(actions, key=order)
         if score(best) < 0:
