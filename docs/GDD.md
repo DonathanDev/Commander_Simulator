@@ -1,5 +1,5 @@
 # Commander Simulator — Game and Product Design Document
-Version 1.0 — December 1, 2026 — common specification for Python and Godot-Kindling.
+Version 1.1 — December 2, 2026 — common specification for Python and Godot-Kindling.
 
 ## 1. Product vision
 Build an offline-first deck-testing laboratory for Commander players. Answer: **Does this deck consistently execute its intended plan, and how do deck changes affect that performance?** Pilot a deck under explicit rules and assumptions, replay meaningful choices, and compare hundreds or thousands of trials. The tool is an original analysis utility, not a multiplayer game client, a card-game reproduction, a marketplace or a tournament win predictor.
@@ -32,6 +32,7 @@ Import → validate → configure → run → inspect → replay → compare →
 
 ## 4. Scope
 M0 Foundation: package/repo, importer, validation, deterministic opening trials and tests. Not full goldfishing.
+M0.5 Knowledge foundation: local versioned Oracle cards, card rulings, Comprehensive Rules and glossary indexed in a shared SQLite schema. Exact identity audit, bounded evidence retrieval, source checksums, strict metadata-only coverage. See [Knowledge snapshot contract](KNOWLEDGE.md).
 M1 Core: legal actions, colored mana, turns, land choices, early spells, engine triggers, commander and recursion subset, event log and coverage policy.
 M2 MVP: complete relevant Anikthea behaviors or explicit approved limitations; batches, replay, stats, sideboard variants, JSON/CSV, headless. Kindling UI functional; Python CLI sufficient.
 M3 Presentation: original graphical workspace, charts, drill-down, accessibility.
@@ -55,6 +56,8 @@ Default: four-player Commander abstraction with one actual pilot; 40 life, 100 t
 Suggested modules: cards (immutable definitions, source/coverage), importers (text and diagnostics), deck (versions, quantities, swaps), rules/engine (legality, cost solver, state transitions), game (mutable state, zones, mana), pilot (mulligan and scoring), opponents (pressure), reporting (events, aggregation, replay), application (orchestration), UI/CLI (adapters). Dependencies point inward; engine never imports UI. Avoid coupling to Anikthea-specific names. Declarative behaviors or vetted handlers, no arbitrary code loaded from external data.
 
 Unique runtime instance IDs for each physical card/token; canonical definition IDs for correlation. Board object tracks controller, owner, tapped, control history, counters, attachments, temporary effects, token/copy characteristics. Large homogeneous token groups can be compactly represented, but retain correct distinct-target behavior. Use checked integer counts; never silently overflow.
+
+Shared reference layer: both implementations may independently read the same SQLite schema 1 generated from pinned local Scryfall Oracle Cards, Rulings and Wizards Comprehensive Rules files. Store source filenames, hashes and rule effective date; separate Oracle identities from printing/face names. Keep reference facts apart from executable definitions. Support exact numbered rules, hierarchy, glossary and bounded lexical evidence packets with card rulings and provenance. The repository does not adjudicate a game, execute imported text or mark a card supported. Unsupported cases must stop or request review; reviewed interactions should eventually be stored alongside versioned evidence and tests, not automatically promoted by model output. Do not require the full corpus in CI; use original small fixtures. See [KNOWLEDGE.md](KNOWLEDGE.md) for the interoperable schema and CLI.
 
 Versioned JSON contracts (schema_version=1, UTF-8; fields below define semantic interchange):
 - Deck: deck_id, name, format, commanders[], main[], candidates[]; entries card_id/name/quantity; original input, deck digest, parent_id and swaps for variants.
@@ -162,7 +165,7 @@ Real benchmark decks:
 User supplies current lists for 2–5. No invented decks or stale substitutions. Coverage target is relevant metrics for first benchmark, with explicit omissions. No precise card-level conclusions when key ability unsupported.
 
 ## 15. Development gates and deliverables
-Gate 1A/M0: package, schema, importer, opening sampler, tests, CLI/headless and documented example. Gate 1B/M1: deterministic turn engine and replay, colored costs, land sequencing, core triggers; F01–09/F12–15/F17 where applicable. Gate 1C/M2: first deck coverage, batch/stats, paired swaps, replay/exports, F10/11/16/20, actual run results. Gate 2/M3: original visual polish, keyboard and display, interactive replay, charts; engine unchanged. Gate 3/M4: pressure presets, protection, recovery, F18–19 and sensitivity analysis. Gate 4/M5: additional decks, manual branching, profiling and expanded rules. At every gate deliver a working executable, tests, example run, changelog, limitations and next scope. If unable, mark feature unavailable rather than output mock behavior.
+Gate 1A/M0: package, schema, importer, opening sampler, tests, CLI/headless and documented example. Gate 1A.5/M0.5: reproducible offline knowledge import, exact identity audit, provenance, indexed rule retrieval and metadata-only enforcement. Gate 1B/M1: deterministic turn engine and replay, colored costs, land sequencing, core triggers; F01–09/F12–15/F17 where applicable. Gate 1C/M2: first deck coverage, batch/stats, paired swaps, replay/exports, F10/11/16/20, actual run results. Gate 2/M3: original visual polish, keyboard and display, interactive replay, charts; engine unchanged. Gate 3/M4: pressure presets, protection, recovery, F18–19 and sensitivity analysis. Gate 4/M5: additional decks, manual branching, profiling and expanded rules. At every gate deliver a working executable, tests, example run, changelog, limitations and next scope. If unable, mark feature unavailable rather than output mock behavior.
 For Kindling: treat this as desktop utility; begin Gate 1A, then 1B and 1C. Do not spend time on branded visual assets. Defer opponents and advanced UI polish until data actually flows.
 
 ## 16. Evaluating the two builds
@@ -178,4 +181,4 @@ Same decks, fixed fixture orders, model coverage, horizon and scenario. Keep a d
 Choose at M2 for base workflow; reassess at M4. Do not compare a high-fidelity backend to mock UI on aesthetics alone.
 
 ## 17. Risks and decisions
-Scope explosion, incorrect pilot bias, false statistical precision, token growth, catalog drift, Godot render-thread load and stale versions. Mitigate with explicit coverage, traces, fixtures, bounded processing, caches and independent engines. Open choices: final name, optional Python GUI framework, authorized data distribution, persistence backend (JSON first), default pressure settings, wider formats. New original project code follows existing MIT license unless changed by owner; card data/assets separate. Prior chat estimates are not a reproducible baseline; rerun honestly. This design is a living specification: update version when semantics change.
+Scope explosion, incorrect pilot bias, false statistical precision, token growth, catalog drift, Godot render-thread load and stale versions. Mitigate with explicit coverage, traces, fixtures, bounded processing, caches and independent engines. Open choices: final name, optional Python GUI framework, authorized data distribution, simulation/report persistence backend (JSON first; SQLite selected for reference facts), default pressure settings, wider formats. New original project code follows existing MIT license unless changed by owner; card data/assets separate. Prior chat estimates are not a reproducible baseline; rerun honestly. This design is a living specification: update version when semantics change.

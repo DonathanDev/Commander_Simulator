@@ -14,3 +14,6 @@ commander-sim = "commander_simulator.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+commander_simulator = ["curated_manifest.json"]

@@ -1,7 +1,8 @@
 """Executable, original synthetic benchmark; no real-card rules asserted."""
 import argparse
 import json
-from .behaviors import Behavior
+from dataclasses import replace
+from .behaviors import Behavior, EffectSpec, LandSearchSpec, LandAuraSpec
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .engine import Game
@@ -15,7 +16,9 @@ def fixture():
     def add(name, cost, types, identity, behavior, count=1, commander=False):
         card_id = f"synthetic-{len(definitions):03}"
         definitions.append(CardDefinition(card_id, name, cost, types, identity,
-                            (), "synthetic-turn-demo-v1", Coverage.SUPPORTED))
+                            (), "synthetic-turn-demo-v1", Coverage.SUPPORTED,
+                            power="2" if "Creature" in types else None,
+                            toughness="2" if "Creature" in types else None))
         behaviors[card_id] = behavior
         if not commander:
             main.extend([name] * count)
@@ -44,13 +47,47 @@ def fixture():
     deck.validate()
     return deck, CardCatalog(tuple(definitions)), behaviors
 
+def ramp_fixture():
+    """Synthetic variants to exercise land ramp, not actual MTG implementations."""
+    deck, catalog, behaviors = fixture()
+    updates = {
+        "Workshop Grove": {"supertypes": ("Basic",), "subtypes": ("Forest",)},
+        "Ivory Meadow": {"supertypes": ("Basic",), "subtypes": ("Plains",)},
+        "Twilight Field": {"subtypes": ("Forest", "Plains")},
+        "Garden Ornament 0": {"subtypes": ("Aura",), "mana_cost": "{G}"},
+        "Garden Ornament 1": {"subtypes": ("Aura",), "mana_cost": "{G}"},
+        "Garden Ornament 2": {"subtypes": ("Aura",), "mana_cost": "{1}{G}"},
+    }
+    definitions = tuple(replace(catalog.resolve(n), **updates.get(n, {}))
+                        for n in dict.fromkeys(deck.main + deck.commanders))
+    for name, spec in (
+        ("Field Notes 0", LandSearchSpec(basic_only=True, enters_tapped=True)),
+        ("Field Notes 1", LandSearchSpec(subtypes=("Forest",))),
+        ("Field Notes 2", LandSearchSpec(subtypes=("Plains",), enters_tapped=True)),
+        ("Field Notes 3", LandSearchSpec(basic_only=True, enters_tapped=True)),
+    ):
+        behaviors[catalog.resolve(name).card_id] = Behavior(
+            resolve_effects=(EffectSpec("search_land", land_search=spec),))
+    for name, spec in (
+        ("Garden Ornament 0", LandAuraSpec(bonus_options=(mana("G"),))),
+        ("Garden Ornament 1", LandAuraSpec(land_subtype="Forest", choose_color=True)),
+        ("Garden Ornament 2", LandAuraSpec(bonus_options=tuple(mana(c) for c in "WUBRG"))),
+    ):
+        behaviors[catalog.resolve(name).card_id] = Behavior(land_aura=spec)
+    behaviors[catalog.resolve("Garden Ornament 3").card_id] = Behavior(
+        extra_land_plays=1, all_basic_land_types=True, copyable=True)
+    return deck, CardCatalog(definitions), behaviors
+
+
 def main():
     p = argparse.ArgumentParser(description="Synthetic eight-turn replay")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--turns", type=int, default=8)
+    p.add_argument("--combat", action="store_true", help="Measure unblocked combat (no win claims)")
+    p.add_argument("--ramp", action="store_true", help="Use the synthetic expanded land/ramp fixture")
     args = p.parse_args()
-    deck, catalog, behaviors = fixture()
-    game = Game(deck, catalog, behaviors, args.seed)
+    deck, catalog, behaviors = ramp_fixture() if args.ramp else fixture()
+    game = Game(deck, catalog, behaviors, args.seed, combat=args.combat)
     report = game.run(DevelopmentPilot(), args.turns)
     print(json.dumps(report, indent=2))
 
