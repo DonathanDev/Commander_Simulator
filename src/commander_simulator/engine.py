@@ -70,14 +70,14 @@ class Game:
             if (b.land_entry is not None or b.cycling_generic) and not definition.is_land:
                 raise ValueError(f"Land-only entry or cycling behavior: {definition.name}")
             if b.land_aura is not None and (types != {"Enchantment"} or "Aura" not in definition.subtypes
-                    or b.mana_options or b.mana_count_type or b.enters_tapped or b.all_basic_land_types):
+                    or b.mana_options or b.paid_mana_options or b.mana_count_type or b.enters_tapped or b.all_basic_land_types):
                 raise ValueError(f"Unsupported land Aura behavior: {definition.name}")
             if not definition.is_land and not types & {"Sorcery", "Instant"} and (b.draw_on_resolve or b.resolve_effects):
                 raise ValueError(f"Unsupported permanent resolution draw: {definition.name}")
             if b.equip_cost is not None and ("Artifact" not in types or "Equipment" not in definition.subtypes):
                 raise ValueError(f"Equipment behavior requires Equipment artifact: {definition.name}")
             if definition.is_land:
-                if types != {"Land"} or not (b.mana_options or b.mana_count_type or set(definition.subtypes) & set(BASIC_LAND_TYPES)) or b.draw_on_resolve or b.resolve_effects:
+                if types != {"Land"} or not (b.mana_options or b.paid_mana_options or b.mana_count_type or set(definition.subtypes) & set(BASIC_LAND_TYPES)) or b.draw_on_resolve or b.resolve_effects:
                     raise ValueError(f"Unsupported land behavior: {definition.name}")
             else:
                 definition.fixed_cost()
@@ -86,7 +86,7 @@ class Game:
                 if not (types <= {"Creature", "Artifact", "Enchantment"}
                         or types in ({"Sorcery"}, {"Instant"})):
                     raise ValueError(f"Unsupported spell type: {definition.name}")
-                if types in ({"Sorcery"}, {"Instant"}) and (b.mana_options or b.enters_tapped or b.haste
+                if types in ({"Sorcery"}, {"Instant"}) and (b.mana_options or b.paid_mana_options or b.enters_tapped or b.haste
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
@@ -375,6 +375,7 @@ class Game:
         for i in battlefield:
             b = self.behavior(i)
             options = b.mana_options
+            paid_options = b.paid_mana_options
             if b.mana_count_type:
                 count = sum(b.mana_count_type in effective[j] for j in battlefield)
                 options = tuple(mana(*([symbol] * count)) for symbol in b.mana_count_colors) if count else ()
@@ -384,33 +385,36 @@ class Game:
                 types = BASIC_LAND_TYPES if all_types else s.definition(i).subtypes
                 options = tuple(sorted(set(options) | {
                     mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5]) if t in types}))
-                # Wake-like triggered mana abilities see only the output of
-                # the land's activation, never another triggered mana bonus.
-                if echoes:
-                    expanded = set()
-                    for base in options:
-                        produced = tuple(n for n, amount in enumerate(base) if amount)
-                        if len(produced) == 1:
-                            expanded.add(tuple(v + (echoes if n == produced[0] else 0)
-                                               for n, v in enumerate(base)))
-                        else:
-                            choices = {base}
-                            for _ in range(echoes):
-                                choices = {tuple(v + (n == color) for n, v in enumerate(option))
-                                           for option in choices for color in produced}
-                            expanded.update(choices)
-                    options = tuple(sorted(expanded))
-                # Each triggered mana bonus resolves with the same activation.
-                # Deduplicate as we go, not after expanding all combinations.
-                for choices in bonuses.get(i, ()):
-                    options = tuple(sorted({tuple(a + b for a, b in zip(base, bonus))
-                                            for base in options for bonus in choices}))
-            if options:
+                # Apply mana triggers independently to each ability's output.
+                # A paid ability must still pay its input before any rider.
+                def expand(base_options):
+                    if echoes:
+                        expanded = set()
+                        for base in base_options:
+                            produced = tuple(n for n, amount in enumerate(base) if amount)
+                            if len(produced) == 1:
+                                expanded.add(tuple(v + (echoes if n == produced[0] else 0)
+                                                   for n, v in enumerate(base)))
+                            else:
+                                choices = {base}
+                                for _ in range(echoes):
+                                    choices = {tuple(v + (n == color) for n, v in enumerate(option))
+                                               for option in choices for color in produced}
+                                expanded.update(choices)
+                        base_options = tuple(sorted(expanded))
+                    for choices in bonuses.get(i, ()):
+                        base_options = tuple(sorted({tuple(a + b for a, b in zip(base, bonus))
+                                                    for base in base_options for bonus in choices}))
+                    return base_options
+                options = expand(options)
+                paid_options = expand(paid_options)
+            if options or paid_options:
                 sources.append(ManaSource(
                     i, options, tapped=s.permanents[i].tapped,
                     creature=i in stats,
                     summoning_sick=s.permanents[i].entered_turn == s.turn,
-                    haste="haste" in stats[i].keywords if i in stats else b.haste))
+                    haste="haste" in stats[i].keywords if i in stats else b.haste,
+                    paid_options=paid_options))
         return tuple(sources)
 
     def casting_cost(self, instance_id: str) -> ManaCost:
@@ -832,7 +836,7 @@ class Game:
             echoes = tuple(i for i in s.permanents if self.behavior(i).land_mana_echo)
             if len(echoes) > 12:
                 multi = tuple(i for i in s.permanents if s.definition(i).is_land and
-                              any(sum(v > 0 for v in option) > 1 for option in self.behavior(i).mana_options))
+                              any(sum(v > 0 for v in option) > 1 for option in (*self.behavior(i).mana_options, *self.behavior(i).paid_mana_options)))
                 if multi:
                     self.request_review((*multi, *echoes), "Too many selectable land mana echoes for bounded payment planning")
                     return
@@ -843,7 +847,7 @@ class Game:
                     flexible.setdefault(p.attached_to, []).append(i)
             for host, ids in flexible.items():
                 multi_output = any(sum(v > 0 for v in option) > 1
-                                   for option in self.behavior(host).mana_options)
+                                   for option in (*self.behavior(host).mana_options, *self.behavior(host).paid_mana_options))
                 if len(ids) + (len(echoes) if multi_output else 0) > 12:
                     self.request_review((host, *ids), "Too many independently selectable Aura mana bonuses for bounded payment planning")
                     return
@@ -1569,11 +1573,40 @@ class Game:
 
     def _pay_mana(self, payment: Payment, source: str):
         s = self.state
+        # Validate the full sequence before mutating state. The output of
+        # an activation is not available to pay that activation's own cost.
+        available = {a.source_id: a for a in self.sources() if a.available}
+        pool = s.mana_pool
+        used = set()
+        for activation in payment.activations:
+            i = activation.source_id
+            ability = available.get(i)
+            input_mana = activation.input_mana
+            if (ability is None or i in used or len(input_mana) != 6
+                    or any(type(n) is not int or n < 0 for n in input_mana)
+                    or any(n > v for n, v in zip(input_mana, pool))):
+                raise ValueError("Illegal mana activation sequence")
+            if sum(input_mana) == 1:
+                options = ability.paid_options
+            elif input_mana == ZERO:
+                options = ability.options
+            else:
+                raise ValueError("Unsupported mana activation cost")
+            if activation.output not in options:
+                raise ValueError("Illegal mana ability output")
+            used.add(i)
+            pool = tuple(v - n + o for v,n,o in zip(pool,input_mana,activation.output))
+        if (any(n < 0 or n > v for n,v in zip(payment.spent,pool))
+                or tuple(v-n for v,n in zip(pool,payment.spent)) != payment.remaining):
+            raise ValueError("Inconsistent mana payment")
         for activation in payment.activations:
             s.permanents[activation.source_id].tapped = True
+            if activation.input_mana != ZERO:
+                self.emit("mana_activation_cost", source_id=activation.source_id,
+                          spent=list(activation.input_mana))
             self.emit("mana_activation", source_id=activation.source_id, output=list(activation.output))
         s.mana_pool = payment.remaining
-        s.mana_spent += sum(payment.spent)
+        s.mana_spent += sum(payment.spent) + sum(sum(a.input_mana) for a in payment.activations)
         self.emit("payment", instance_id=source, spent=list(payment.spent), remaining=list(payment.remaining))
 
     def _mill_cards(self, source: str, amount: int) -> tuple[str, ...]:
