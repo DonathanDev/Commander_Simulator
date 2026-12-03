@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 78)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 80)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -567,7 +567,7 @@ class ActualSnapshotTests(unittest.TestCase):
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
         lands = [n for n in deck.main if c.catalog.resolve(n).is_land]
         self.assertEqual(len(lands),35)
-        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),33)
+        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),34)
         deck = parse_deck(Path("examples/anikthea-advanced-land-smoke.txt").read_text())
         c = build_curated(repo, deck.main, deck.commanders[0])
         self.assertTrue(all(v == "supported" for v in c.audit.values()))
