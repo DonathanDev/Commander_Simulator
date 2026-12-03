@@ -17,6 +17,14 @@ class DevelopmentPilot:
                 if bounce and not any(game.state.definition(i).is_land for i in game.state.permanents):
                     return 5
                 tapped = game.land_would_enter_tapped(action.instance_id)
+                if (b.paid_mana_options and not b.mana_options
+                        and not set(d.subtypes) & set(BASIC_LAND_TYPES)
+                        and not game._all_basic_types_active()
+                        and not any(game.state.mana_pool)
+                        and not any(s.available and s.options for s in game.sources())):
+                    # A filter without a free ability cannot seed itself.
+                    # Prefer a working land drop, but still develop it if alone.
+                    return 65
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
             if action.kind == "activate":
                 spec = game.activation_spec(action.instance_id)

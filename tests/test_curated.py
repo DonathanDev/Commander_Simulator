@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from commander_simulator.cards import Coverage
-from commander_simulator.curated import (RULEBOOK_SHA256, build_curated, reviewed_behaviors,
+from commander_simulator.curated import (MANIFEST, RULEBOOK_SHA256, build_curated, reviewed_behaviors,
                                           evidence_digest)
 from commander_simulator.deck import Deck, parse_deck
 from commander_simulator.engine import Game, UnsupportedCardError
@@ -301,6 +301,9 @@ class ActualSnapshotTests(unittest.TestCase):
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
         self.assertEqual(sum(v == "supported" for v in c.audit.values()), 80)
         self.assertEqual(len(c.audit), 92)
+        main_and_commander = deck.main + deck.commanders
+        self.assertEqual(sum(c.audit[n] == "supported" for n in main_and_commander), 91)
+        self.assertEqual(sum(c.audit[n] == "supported" for n in set(main_and_commander)), 79)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
 
@@ -686,6 +689,20 @@ class ActualSnapshotTests(unittest.TestCase):
 
     def test_actual_prairie_and_composer(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        self.assertEqual(repo.source_revision,
+                         "ea98ec5efbbdba2f54f858bff4c2de68ccad82cef5e5a6c7a14681fedeceebc8")
+        self.assertTrue(any(v["dataset"] == "comprehensive_rules" and
+                            v["sha256"] == RULEBOOK_SHA256 for v in repo.versions))
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))["cards"]
+        for name in ("Sungrass Prairie", "Composer of Spring"):
+            card = repo.card(name)
+            self.assertIsNotNone(card)
+            self.assertEqual(evidence_digest(card), manifest[name], name)
+        prairie_record = repo.card("Sungrass Prairie")
+        self.assertEqual(prairie_record["oracle_text"].strip(), "{1}, {T}: Add {G}{W}.")
+        composer_record = repo.card("Composer of Spring")
+        self.assertIn("six or more enchantments", composer_record["oracle_text"])
+        self.assertIn("creature or land card", composer_record["oracle_text"])
         names = ("Sungrass Prairie", "Composer of Spring", "Forest", "Wild Growth",
                  "Sythis, Harvest's Hand", "Plains", "Swamp")
         main = names + ("Forest",) * 92

@@ -136,6 +136,19 @@ class ComposerPlacementTests(unittest.TestCase):
         self.assertEqual(len(pilot.choices), 6)
         self.assertEqual(g.state.lands_played, 0)
 
+    def test_development_pilot_prefers_land_early_and_creature_later(self):
+        g = self.game()
+        pilot = DevelopmentPilot()
+        conductor = self.put(g, "Conductor")
+        names = ("Plains", "Scout", "Enchanted Scout")
+        candidates = tuple(self.find(g, n) for n in names)
+        self.assertEqual(pilot.choose_composer_placement(g, conductor, candidates), candidates[0])
+        self.put(g, "Forest")
+        for i in tuple(g.state.zones[Zone.LIBRARY])[:3]:
+            g.state.move(i, Zone.LIBRARY, Zone.BATTLEFIELD)
+        selected = pilot.choose_composer_placement(g, conductor, candidates)
+        self.assertEqual(selected, candidates[1])
+
     def test_placed_enchantment_triggers_additional_placement(self):
         pilot = PlacementPilot("Enchanted Scout")
         g = self.game(pilot)

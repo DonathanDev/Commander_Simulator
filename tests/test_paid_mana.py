@@ -1,30 +1,31 @@
 import random
+from time import perf_counter
 import unittest
 from commander_simulator.mana import ManaCost, ManaSource, mana, plan_payment
 
 class PaidManaTests(unittest.TestCase):
     def setUp(self):
-        self.prairie = ManaSource("a-prairie", (mana("C"),),
+        self.dual_ability_filter = ManaSource("a-filter", (mana("C"),),
                                   paid_options=(mana("G", "W"),))
         self.forest = ManaSource("z-forest", (mana("G"),))
 
     def test_no_self_funding(self):
-        self.assertIsNone(plan_payment(ManaCost.parse("{G}{W}"), (self.prairie,)))
+        self.assertIsNone(plan_payment(ManaCost.parse("{G}{W}"), (self.dual_ability_filter,)))
 
     def test_free_ability_available(self):
-        p = plan_payment(ManaCost.parse("{C}"), (self.prairie,))
+        p = plan_payment(ManaCost.parse("{C}"), (self.dual_ability_filter,))
         self.assertEqual(p.activations[0].input_mana, mana())
         self.assertEqual(p.spent, mana("C"))
 
     def test_payment_order_and_accounting(self):
-        p = plan_payment(ManaCost.parse("{G}{W}"), (self.prairie, self.forest))
-        self.assertEqual([a.source_id for a in p.activations], ["z-forest", "a-prairie"])
+        p = plan_payment(ManaCost.parse("{G}{W}"), (self.dual_ability_filter, self.forest))
+        self.assertEqual([a.source_id for a in p.activations], ["z-forest", "a-filter"])
         self.assertEqual(p.activations[1].input_mana, mana("G"))
         self.assertEqual(p.spent, mana("G", "W"))
         self.assertEqual(p.remaining, mana())
 
     def test_floating_mana(self):
-        p = plan_payment(ManaCost.parse("{W}"), (self.prairie,), mana("B"))
+        p = plan_payment(ManaCost.parse("{W}"), (self.dual_ability_filter,), mana("B"))
         self.assertEqual(p.activations[0].input_mana, mana("B"))
         self.assertEqual(p.remaining, mana("G"))
 
@@ -33,7 +34,7 @@ class PaidManaTests(unittest.TestCase):
         self.assertIsNone(plan_payment(ManaCost.parse("{G}"), sources))
 
     def test_paid_chain_and_hybrid(self):
-        sources = (self.prairie, ManaSource("b-filter", (), paid_options=(mana("W","W"),)))
+        sources = (self.dual_ability_filter, ManaSource("b-filter", (), paid_options=(mana("W","W"),)))
         p = plan_payment(ManaCost.parse("{W}{W}{G/W}"), sources, mana("C"))
         self.assertEqual(len(p.activations), 2)
         self.assertEqual(p.remaining, mana())
@@ -119,11 +120,13 @@ class PaidManaTests(unittest.TestCase):
         sources = tuple(ManaSource(f"land-{i:02}", tuple(mana(c) for c in "WUBRG"))
                         for i in range(40)) + (
                             ManaSource("filter", (), paid_options=(mana("G", "W"),)),)
+        started = perf_counter()
         plan = plan_payment(ManaCost.parse("{2}{G}{W}"), sources)
         self.assertEqual(len(plan.activations), 4)
         self.assertEqual(sum(plan.spent), 4)
         self.assertEqual(plan, plan_payment(ManaCost.parse("{2}{G}{W}"), tuple(reversed(sources))))
         self.assertIsNone(plan_payment(ManaCost.parse("{C}"), sources))
+        print(f"\nPaid mana diagnostic: 3 plans, 41 sources, {perf_counter() - started:.6f}s")
 
 if __name__ == "__main__":
     unittest.main()
