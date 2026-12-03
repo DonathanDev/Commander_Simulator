@@ -1653,6 +1653,27 @@ class Game:
                 self.draw(extra=True, source=source)
                 if s.outcome:
                     break
+        elif effect.effect == "composer_place":
+            # The threshold and the choice are determined on resolution.
+            # This is placement, not casting or playing a land.
+            count = sum("Enchantment" in t for t in battlefield_types(self).values())
+            candidates = tuple(i for i in s.zones[Zone.HAND]
+                               if s.definition(i).is_land or
+                               (count >= 6 and "Creature" in s.definition(i).types))
+            choose = getattr(self._pilot, "choose_composer_placement", None)
+            selected = choose(self, source, candidates) if choose and candidates else (
+                candidates[0] if candidates else None)
+            if selected is not None and selected not in candidates:
+                raise ValueError("Invalid Composer placement choice")
+            self.emit("composer_place", source_id=source, selected_id=selected,
+                      enchantments=count)
+            if selected is not None:
+                if not self._supported_layout(selected) or (
+                        "Aura" in s.definition(selected).subtypes and
+                        self.behavior(selected).land_aura is None):
+                    self.request_review((source, selected), "Unsupported Composer entry")
+                    return
+                self._enter(selected, Zone.HAND, force_tapped=True)
         elif effect.effect == "opponent_team_minus_pt":
             self.emit("opponent_team_minus_pt", source_id=source, amount=effect.amount,
                       affected_ids=[], reason="inert_opponents")
