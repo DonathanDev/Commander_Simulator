@@ -207,6 +207,81 @@ class CuratedTests(unittest.TestCase):
         self.assertEqual(len(accepted), 1)
         self.assertIsNone(g.state.outcome)
 
+    def test_legendary_commander_copy_keeps_entrance_trigger_before_sba(self):
+        class KeepOriginal(DevelopmentPilot):
+            def choose_legend(self,g,candidates):
+                return g.state.commander_id
+        g=self.game(("Ondu Spiritdancer","Forest","Forest","Forest","Plains","Swamp"),combat=True)
+        self.put(g,"Ondu Spiritdancer")
+        for n in ("Forest","Forest","Forest","Plains","Swamp"):
+            self.put(g,n)
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==g.state.commander_id),pilot=KeepOriginal())
+        copies=[i for i,c in g.state.cards.items() if c.is_token and c.definition.name==COMMANDER]
+        self.assertEqual(len(copies),1)
+        copy=copies[0]
+        self.assertIn(copy,g.state.ceased_tokens)
+        self.assertIn(g.state.commander_id,g.state.permanents)
+        self.assertTrue(any(e["kind"]=="trigger" and e["source_id"]==copy and
+                            e["effect"]=="exile_enchantment_copy" for e in g.events))
+        self.assertIsNone(g.state.outcome)
+
+    def test_keep_commander_copy_does_not_transfer_commander_designation(self):
+        class KeepToken(DevelopmentPilot):
+            def choose_legend(self,g,candidates):
+                return next(i for i in candidates if g.state.cards[i].is_token)
+        g=self.game(("Ondu Spiritdancer","Forest","Forest","Forest","Plains","Swamp"),combat=True)
+        self.put(g,"Ondu Spiritdancer")
+        for n in ("Forest","Forest","Forest","Plains","Swamp"):
+            self.put(g,n)
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==g.state.commander_id),pilot=KeepToken())
+        copy=next(i for i in g.state.permanents if g.state.cards[i].is_token)
+        self.assertIn(g.state.commander_id,g.state.zones[Zone.COMMAND])
+        g.state.turn+=1
+        g.enter_phase(Phase.COMBAT)
+        g.combat((copy,),pilot=KeepToken())
+        self.assertEqual(g.state.combat_damage,4)
+        self.assertEqual(g.state.commander_damage,0)
+
+    def test_legendary_copy_entrance_ability_resolves_after_it_ceases(self):
+        g=self.game(("Doubling Season","Forest","Forest","Forest","Plains","Swamp"),combat=True)
+        for n in ("Forest","Forest","Forest","Plains","Swamp"):
+            self.put(g,n)
+        original=g.state.commander_id
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==original),pilot=DevelopmentPilot())
+        target=self.hand(g,"Doubling Season")
+        g.move_card(target,Zone.HAND,Zone.GRAVEYARD)
+        duplicate=g.create_copies(original,1,original)[0]
+        g.resolve_stack()
+        self.assertIn(duplicate,g.state.ceased_tokens)
+        self.assertIn(target,g.state.zones[Zone.EXILE])
+        self.assertTrue(any(g.state.cards[i].is_token and g.state.definition(i).name=="Doubling Season"
+                            for i in g.state.permanents))
+
+    def test_modified_legendary_copy_retains_supertype(self):
+        g=self.game((SYTHIS,"Forest","Forest","Forest","Plains","Swamp"))
+        target=self.hand(g,SYTHIS)
+        g.move_card(target,Zone.HAND,Zone.GRAVEYARD)
+        for n in ("Forest","Forest","Forest","Plains","Swamp"):
+            self.put(g,n)
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==g.state.commander_id),pilot=DevelopmentPilot())
+        copied=next(i for i in g.state.permanents if g.state.cards[i].is_token)
+        d=g.state.definition(copied)
+        self.assertIn("Legendary",d.supertypes)
+        self.assertEqual((d.power,d.toughness),("3","3"))
+        self.assertEqual(d.colors,("B",))
+        self.assertIn(target,g.state.zones[Zone.EXILE])
+
+    def test_aura_copy_remains_review_gated(self):
+        g=self.game(("Ondu Spiritdancer","Utopia Sprawl","Forest"))
+        self.put(g,"Ondu Spiritdancer")
+        self.put(g,"Forest")
+        spell=self.hand(g,"Utopia Sprawl")
+        action=next(a for a in g.legal_actions() if a.instance_id==spell and a.chosen_color=="W")
+        g.execute(action,pilot=DevelopmentPilot())
+        self.assertEqual(g.state.outcome,"review_required")
+        review=next(e["evidence"] for e in g.events if e["kind"]=="review_required")
+        self.assertEqual(set(review["names"]),{"Ondu Spiritdancer","Utopia Sprawl"})
+
     def test_unsupported_preflight_keeps_evidence(self):
         c = self.catalog(("Forest", "Unimplemented Fixture"))
         d = Deck(("Forest",)*98 + ("Unimplemented Fixture",), (COMMANDER,), ())
@@ -222,7 +297,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 48)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 54)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -236,15 +311,16 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a["outcome"], "horizon")
 
-    def test_actual_unsupported_copy_captures_both_cards(self):
+    def test_actual_legendary_copy_no_longer_requires_review(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-reviewed-smoke.txt").read_text())
         c = build_curated(repo, deck.main, deck.commanders[0])
         report = Game(deck, c.catalog, c.behaviors, 42, combat=True).run(DevelopmentPilot(), 8)
-        self.assertEqual(report["outcome"], "review_required")
-        review = next(e["evidence"] for e in report["events"] if e["kind"] == "review_required")
-        self.assertEqual({i["name"] for i in review["cards"]}, {COMMANDER, "Ondu Spiritdancer"})
-        self.assertTrue(all(i["rulings"] for i in review["cards"]))
+        self.assertTrue(any(e["kind"] == "legend_choice" for e in report["events"]))
+        for event in report["events"]:
+            if event["kind"] == "review_required":
+                self.assertNotEqual({i["name"] for i in event["evidence"]["cards"]},
+                                    {COMMANDER, "Ondu Spiritdancer"})
 
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
@@ -252,11 +328,11 @@ class ActualSnapshotTests(unittest.TestCase):
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
         lands = [n for n in deck.main if c.catalog.resolve(n).is_land]
         self.assertEqual(len(lands),35)
-        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),32)
+        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),33)
         deck = parse_deck(Path("examples/anikthea-advanced-land-smoke.txt").read_text())
         c = build_curated(repo, deck.main, deck.commanders[0])
         self.assertTrue(all(v == "supported" for v in c.audit.values()))
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],6)
+        self.assertEqual(a["schema_version"],7)

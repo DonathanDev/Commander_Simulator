@@ -206,3 +206,31 @@ A separate land-heavy smoke fixture changes 13 basic-land slots in the prior rev
 50 seeds (0–49), 8 turns, combat enabled, development-v3 policy: 40 horizon, nine review_required (Ondu copying Anikthea legendary interaction), one deck_out. Recorded 50 conditional-entry decisions (18 basic-count, 17 life-payment decisions, 15 reveal), 16 life payments, seven cycling activations, four scry resolutions, three bounce returns. These are smoke-test diagnostics, not causal comparisons, deck strength, or estimates of real land behavior frequency. Local all 188 tests pass, four optional full-dataset integration checks; default CI runs 184 tests and skips four external-data cases. 17 tests added beyond checkpoint H.
 
 Next: graveyard/upkeep/first-main-phase mechanics, landfall, tutors (Entomb) and targeted recursion (Hall of Heliod's Generosity), then dynamic enchantment characteristics and sagas. Remaining copies and opponent-dependent effects stay review-gated.
+
+## M1 checkpoint J — graveyard, phase triggers and targeted recursion
+
+The solo engine now discovers and resolves upkeep and first-main-phase triggers, handles targeted graveyard-to-hand/top-of-library effects, and supports fixed-cost tap or exile-source activations. Events for permanents put into a graveyard from the battlefield capture the predeparture state, including simultaneous departures; creature death events remain separate. Trigger targets carry zone-object versions and are revalidated at resolution. Authored instants may be cast during supported main-phase windows; there is still no general priority or response window.
+
+Six additional real-card handlers are pinned to reviewed Oracle text, rulings and the Comprehensive Rules snapshot:
+
+- Entomb: mandatory choice from an unrestricted library search when nonempty, move to graveyard, shuffle even when empty.
+- Nyx Weaver: upkeep mill two; paid exile-source activation returns a targeted card from the controller's graveyard to hand. Summoning sickness does not prevent the exile activation.
+- Ripples of Undeath: first-main-phase mill three, optional payment of one mana and three life to recover one card actually milled by this resolution. Recovery is not a draw. A custom policy can pay its last three life; the next supported state-based boundary checks for loss. The engine omits pointless recovery payments when there is no eligible card.
+- Hall of Heliod's Generosity: colorless mana or a paid tap activation returning a targeted enchantment to the library top. Its own mana cannot pay for that same tap activation.
+- Neva, Stalked by Nightmares: targeted creature/enchantment return on entrance and counters when an enchantment the controller controls goes from battlefield to graveyard, including tokens.
+- Starfield Mystic: enchantment spell discount and a counter trigger for enchantments put into the controller's graveyard from the battlefield.
+
+Reviewed CR references include 119.4 (life payment), 400.7 (zone changes), 503.1 and 505.1 (phase timing), 602.2b (activation costs), 603.2/3/6a/6c/10a (trigger discovery, ordering and predeparture observation), 605.3a (mana abilities), 608.2b/d (resolution and choices), 704.5j (legend rule), 707.2/9 (copiable values and modifications), and 903.3 (commander designation). The explicitly supported copy subset now includes Sythis and Anikthea as legendary permanents. Copy entrance triggers are discovered before the legend-rule action and still resolve when their sources cease to exist. A token copying a commander never inherits that designation. Aura copies remain gated, as do unsupported layouts and land copies.
+
+Replay schema v7 records phase, mill, search, recovery, activation and recursion events. Development pilot v4 scores recursion choices and favors development engines, land drops and useful graveyard targets; it is a deterministic heuristic, not an optimized search policy. Activated abilities are offered during the supported main-phase windows only. Opponent spells, priority, commander replacement to hand/library, and noncast Aura entrance remain outside this checkpoint's scope.
+
+Audit: 56 reviewed handlers in the catalog. The historical list resolves 54/92 distinct names including candidates, 53/88 main-plus-commander unique names, and 65/100 physical main-plus-commander cards, including 33/35 land slots. Strict full-deck preflight still exits 2 because 35 cards lack supported behavior. Exotic Orchard and Sungrass Prairie remain gated. No actual-deck statistics or win rates are produced.
+
+    python -m commander_simulator.curated --database data/processed/mtg_knowledge.db --deck examples/anikthea-graveyard-smoke.txt --run --combat --seed 42
+    MTG_KNOWLEDGE_DB=data/processed/mtg_knowledge.db python -m unittest discover -s tests -v
+
+The separate smoke fixture has 67 lands, not the user's original composition. In 50 seeds (0–49) at eight turns with combat enabled, 48 reached the horizon and two requested review on Ondu Spiritdancer copying Utopia Sprawl. The event log recorded 79 mill events, 13 graveyard searches, 15 paid Ripples recoveries, five activations, six graveyard-to-hand returns outside the Ripples event, one library-top return and six legend choices. These are exercise/coverage diagnostics, not representative deck performance or a win-rate estimate.
+
+Local full-database suite: all 209 tests passed (21 additional tests since checkpoint I). Default suite: 205 passed, four external-data checks skipped. Regressions include target legality and stale targets, phase trigger multiplicity, mill exhaustion, life/mana affordability, mandatory searches, source-cost exclusion, token and simultaneous deaths, and legendary copy cleanup and commander identity.
+
+Next: noncast Aura entrance and copy attachment choices, mass recursion (Eerie Ultimatum), and continuous characteristic effects (Starfield of Nyx), keeping unsupported interactions visibly review-gated. Landfall, sagas, interaction/pressure and statistically representative complete-deck comparisons remain later goals.

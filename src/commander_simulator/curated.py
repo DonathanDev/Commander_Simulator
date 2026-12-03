@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, LandEntrySpec, TokenSpec, TriggerSpec
+from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, LandEntrySpec, TokenSpec, TriggerSpec, ActivationSpec, MillRecoverySpec
 from .cards import CardCatalog, Coverage
 from .characteristics import AnthemSpec
 from .knowledge.repository import KnowledgeRepository
@@ -62,6 +62,19 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Temple of Silence": Behavior(mana_options=_options("WB"), enters_tapped=True,
             triggers=(TriggerSpec("self_enter", "scry"),)),
         "Indatha Triome": Behavior(enters_tapped=True, cycling_generic=3),
+        "Entomb": Behavior(resolve_effects=(EffectSpec("search_graveyard"),)),
+        "Nyx Weaver": Behavior(triggers=(TriggerSpec("self_upkeep", "mill", amount=2),),
+            activation=ActivationSpec("{1}{B}{G}", "return_graveyard_hand", exile_source=True), copyable=True),
+        "Ripples of Undeath": Behavior(triggers=(TriggerSpec("self_first_main", "mill_recover", amount=3,
+            mill_recovery=MillRecoverySpec("{1}", 3)),), copyable=True),
+        "Hall of Heliod's Generosity": Behavior(mana_options=(mana("C"),),
+            activation=ActivationSpec("{1}{W}", "return_enchantment_top", tap_source=True)),
+        "Starfield Mystic": Behavior(reduce_type="Enchantment", reduce_generic=1,
+            triggers=(TriggerSpec("graveyard_from_battlefield", "add_plus_counters", "Enchantment"),)),
+        "Neva, Stalked by Nightmares": Behavior(triggers=(
+            TriggerSpec("self_enter", "return_creature_enchantment_hand"),
+            TriggerSpec("graveyard_from_battlefield", "add_plus_counters", "Enchantment",
+                        then=(EffectSpec("scry"),)))),
         "Sol Ring": Behavior(mana_options=(mana("C", "C"),)),
         "Farseek": _search("Plains", "Island", "Swamp", "Mountain", tapped=True),
         "Nature's Lore": _search("Forest"),
@@ -76,7 +89,7 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
             triggers=(TriggerSpec("cast", "gain_life", "Enchantment"),)),
         "Jukai Naturalist": Behavior(reduce_type="Enchantment", reduce_generic=1, lifelink=True, copyable=True),
         "Sythis, Harvest's Hand": Behavior(triggers=(
-            TriggerSpec("cast", "gain_life", "Enchantment", then=(EffectSpec("draw"),)),)),
+            TriggerSpec("cast", "gain_life", "Enchantment", then=(EffectSpec("draw"),)),), copyable=True),
         "Mesa Enchantress": Behavior(triggers=(TriggerSpec("cast", "draw", "Enchantment", optional=True),)),
         "Verduran Enchantress": Behavior(triggers=(TriggerSpec("cast", "draw", "Enchantment", optional=True),)),
         "Satyr Enchanter": Behavior(draw_on_cast_type="Enchantment"),
@@ -95,7 +108,7 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Ondu Spiritdancer": Behavior(triggers=(TriggerSpec("enter", "copy_subject", "Enchantment",
             optional=True, once_each_turn=True),)),
         "Anikthea, Hand of Erebos": Behavior(triggers=(TriggerSpec("self_enter", "exile_enchantment_copy"),
-            TriggerSpec("self_attack", "exile_enchantment_copy"))),
+            TriggerSpec("self_attack", "exile_enchantment_copy")), copyable=True),
     }
     # A colorless commander gives these cards no usable mana ability; a
     # colorless Command Tower is outside the current land preflight contract.

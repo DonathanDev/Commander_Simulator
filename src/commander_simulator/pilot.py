@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v3"
+    name = "development-v4"
 
     def choose(self, game, actions):
         if not actions:
@@ -18,6 +18,14 @@ class DevelopmentPilot:
                     return 5
                 tapped = game.land_would_enter_tapped(action.instance_id)
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
+            if action.kind == "activate":
+                # Retrieval is below developing new engines; keep Nyx Weaver
+                # milling until a valuable target is available.
+                target = game.behavior(action.target_id)
+                if b.activation.exile_source and not (target.token_multiplier > 1 or target.triggers
+                        or target.draw_on_cast_type or target.draw_on_enter_type):
+                    return -1
+                return 50
             if action.kind == "cycle":
                 from .game_state import Zone
                 hand_lands = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
@@ -40,6 +48,9 @@ class DevelopmentPilot:
         def order(action):
             # Prefer a land that will still be untapped after paying for
             # its Aura, and a chosen color that helps current hand spells.
+            if action.kind == "activate":
+                target = game.behavior(action.target_id)
+                return -score(action), 0, -target.token_multiplier, action.instance_id, action.target_id, ""
             if action.target_id is not None:
                 paid = {a.source_id for a in action.payment.activations}
                 tapped = game.state.permanents[action.target_id].tapped or action.target_id in paid
@@ -54,7 +65,7 @@ class DevelopmentPilot:
             return -score(action), 0, 0, action.instance_id, "", ""
         best = min(actions, key=order)
         if score(best) < 0:
-            return None, "Preserve land card instead of cycling"
+            return None, "Preserve resources rather than use low-value activation"
         return best, f"Development score {score(best)}; {len(actions)} legal choices"
 
     def discard(self, game):
@@ -105,6 +116,27 @@ class DevelopmentPilot:
             for n in range(5):
                 supply[n] += max(option[n] for option in source.options)
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
+
+    def choose_tutor_graveyard(self, game, source, candidates):
+        def score(i):
+            d, b = game.state.definition(i), game.behavior(i)
+            safe_target = ("Enchantment" in d.types and "Aura" not in d.subtypes
+                           and b.copyable and ("Legendary" not in d.supertypes or not any(
+                               game.state.definition(j).name == d.name for j in game.state.permanents)))
+            return (not safe_target, -b.token_multiplier, -len(b.triggered_abilities()), d.name, i)
+        return min(candidates, key=score)
+
+    def choose_milled_recovery(self, game, source, candidates, life_cost):
+        from .game_state import Zone
+        if game.state.life <= life_cost + 5:
+            return None
+        need_land = not any(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
+        def score(i):
+            d, b = game.state.definition(i), game.behavior(i)
+            # Leave copyable multipliers in the graveyard if possible.
+            return (d.is_land != need_land, b.token_multiplier > 1,
+                    -len(b.triggered_abilities()), i)
+        return min(candidates, key=score)
 
     def choose_return_land(self, game, source, candidates):
         # A mandatory bounce may return itself. Prefer other tapped lands,

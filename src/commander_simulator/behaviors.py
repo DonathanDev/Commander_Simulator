@@ -1,6 +1,6 @@
 """Explicit, bounded behavior primitives for curated goldfish fixtures."""
 from dataclasses import dataclass
-from .mana import ManaSource, Vector, SYMBOLS
+from .mana import ManaSource, ManaCost, Vector, SYMBOLS
 from .characteristics import AnthemSpec
 
 @dataclass(frozen=True)
@@ -77,7 +77,35 @@ class LandAuraSpec:
         if self.bonus_options:
             ManaSource("validate-aura", self.bonus_options)
 
-TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand"})
+TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand",
+                              "return_creature_enchantment_hand", "return_enchantment_top"})
+
+@dataclass(frozen=True)
+class ActivationSpec:
+    """One authored mana payment plus source cost and graveyard target."""
+    mana_cost: str
+    effect: str
+    tap_source: bool = False
+    exile_source: bool = False
+
+    def __post_init__(self):
+        ManaCost.parse(self.mana_cost)
+        if (self.effect not in {"return_graveyard_hand", "return_enchantment_top"}
+                or type(self.tap_source) is not bool or type(self.exile_source) is not bool
+                or self.tap_source == self.exile_source):
+            raise ValueError("Unsupported graveyard activation")
+
+
+@dataclass(frozen=True)
+class MillRecoverySpec:
+    mana_cost: str
+    life_cost: int
+
+    def __post_init__(self):
+        ManaCost.parse(self.mana_cost)
+        if type(self.life_cost) is not int or not 1 <= self.life_cost <= 10:
+            raise ValueError("Invalid recovery life cost")
+
 
 @dataclass(frozen=True)
 class EffectSpec:
@@ -85,11 +113,13 @@ class EffectSpec:
     amount: int = 1
     token: TokenSpec | None = None
     land_search: LandSearchSpec | None = None
+    mill_recovery: MillRecoverySpec | None = None
 
     def __post_init__(self):
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
-                               "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand"):
+                               "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
+                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top"):
             raise ValueError("Unsupported effect")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
@@ -97,7 +127,9 @@ class EffectSpec:
             raise ValueError("Token template required only for create_token")
         if (self.effect == "search_land") != isinstance(self.land_search, LandSearchSpec) or (self.effect != "search_land" and self.land_search is not None):
             raise ValueError("Land search effect requires a search specification")
-        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject", "scry", "return_land_hand"} and self.amount != 1:
+        if (self.effect == "mill_recover") != isinstance(self.mill_recovery, MillRecoverySpec) or (self.effect != "mill_recover" and self.mill_recovery is not None):
+            raise ValueError("Mill recovery requires a payment specification")
+        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject", "scry", "return_land_hand", "search_graveyard"} and self.amount != 1:
             raise ValueError("Single-object effect requires amount 1")
 
 @dataclass(frozen=True)
@@ -113,16 +145,19 @@ class TriggerSpec:
     optional: bool = False
     once_each_turn: bool = False
     land_search: LandSearchSpec | None = None
+    mill_recovery: MillRecoverySpec | None = None
 
     def __post_init__(self):
         if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
                                               self.optional, self.once_each_turn)):
             raise ValueError("Trigger flags must be boolean")
-        if self.event in ("self_enter", "self_attack", "self_dies") and self.other_only:
+        if self.event in ("self_enter", "self_attack", "self_dies", "self_upkeep", "self_first_main") and self.other_only:
             raise ValueError("Self-entry trigger cannot exclude itself")
-        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies"):
+        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies", "self_upkeep", "self_first_main", "graveyard_from_battlefield"):
             raise ValueError("Unsupported trigger event")
-        EffectSpec(self.effect, self.amount, self.token, self.land_search)
+        if self.event in ("self_upkeep", "self_first_main") and (self.subject_type is not None or self.nontoken_only):
+            raise ValueError("Phase triggers do not filter a separate event subject")
+        EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery)
         if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
             raise ValueError("Invalid compound effect")
         if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
@@ -134,7 +169,7 @@ class TriggerSpec:
             raise ValueError("Once-per-turn currently supported only for optional subject copy")
 
     def effects(self) -> tuple[EffectSpec, ...]:
-        return (EffectSpec(self.effect, self.amount, self.token, self.land_search),) + self.then
+        return (EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery),) + self.then
 
 @dataclass(frozen=True)
 class Behavior:
@@ -163,8 +198,11 @@ class Behavior:
     land_aura: LandAuraSpec | None = None
     land_entry: LandEntrySpec | None = None
     cycling_generic: int = 0
+    activation: ActivationSpec | None = None
 
     def __post_init__(self):
+        if self.activation is not None and not isinstance(self.activation, ActivationSpec):
+            raise ValueError("Invalid activation specification")
         if self.land_entry is not None and (not isinstance(self.land_entry, LandEntrySpec) or self.enters_tapped):
             raise ValueError("Conditional land entry cannot combine with unconditional tapped entry")
         if type(self.cycling_generic) is not int or not 0 <= self.cycling_generic <= 10:

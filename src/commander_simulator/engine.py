@@ -67,22 +67,24 @@ class Game:
             if b.land_aura is not None and (types != {"Enchantment"} or "Aura" not in definition.subtypes
                     or b.mana_options or b.mana_count_type or b.enters_tapped or b.all_basic_land_types):
                 raise ValueError(f"Unsupported land Aura behavior: {definition.name}")
-            if not definition.is_land and "Sorcery" not in types and (b.draw_on_resolve or b.resolve_effects):
+            if not definition.is_land and not types & {"Sorcery", "Instant"} and (b.draw_on_resolve or b.resolve_effects):
                 raise ValueError(f"Unsupported permanent resolution draw: {definition.name}")
             if definition.is_land:
                 if types != {"Land"} or not (b.mana_options or b.mana_count_type or set(definition.subtypes) & set(BASIC_LAND_TYPES)) or b.draw_on_resolve or b.resolve_effects:
                     raise ValueError(f"Unsupported land behavior: {definition.name}")
             else:
                 definition.fixed_cost()
+                if types == {"Instant"} and not (b.resolve_effects or b.draw_on_resolve):
+                    raise ValueError(f"Unsupported instant without authored resolution: {definition.name}")
                 if not (types <= {"Creature", "Artifact", "Enchantment"}
-                        or types == {"Sorcery"}):
+                        or types in ({"Sorcery"}, {"Instant"})):
                     raise ValueError(f"Unsupported spell type: {definition.name}")
-                if types == {"Sorcery"} and (b.mana_options or b.enters_tapped or b.haste
+                if types in ({"Sorcery"}, {"Instant"}) and (b.mana_options or b.enters_tapped or b.haste
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
-                        or b.extra_land_plays or b.all_basic_land_types or b.land_aura):
-                    raise ValueError(f"Unsupported sorcery behavior: {definition.name}")
+                        or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation):
+                    raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
 
@@ -177,6 +179,10 @@ class Game:
         self.state.mana_pool = ZERO
         self.state.phase = phase
         self.emit("phase")
+        if phase in (Phase.UPKEEP, Phase.MAIN1) and not self.state.outcome:
+            event = "upkeep" if phase == Phase.UPKEEP else "first_main"
+            self._queue_triggers(RulesEvent(event, tuple(self.state.permanents)))
+            self.resolve_stack()
 
     def draw(self, *, extra: bool = False, source: str | None = None):
         s = self.state
@@ -312,6 +318,21 @@ class Game:
                         if self._aura_target_legal(aura, target, all_types=all_types):
                             colors = tuple(SYMBOLS[:5]) if aura.choose_color else (None,)
                             actions.extend(Action("cast", i, payment, target, color) for color in colors)
+        for i in s.zones[Zone.BATTLEFIELD]:
+            spec = self.behavior(i).activation
+            if spec is None:
+                continue
+            if spec.tap_source and (s.permanents[i].tapped or
+                ("Creature" in s.definition(i).types and s.permanents[i].entered_turn == s.turn
+                 and "haste" not in battlefield_characteristics(self)[i].keywords)):
+                continue
+            candidates = self._graveyard_candidates(spec.effect)
+            if not candidates:
+                continue
+            eligible = tuple(source for source in sources if not (spec.tap_source and source.source_id == i))
+            payment = plan_payment(ManaCost.parse(spec.mana_cost), eligible, s.mana_pool)
+            if payment is not None:
+                actions.extend(Action("activate", i, payment, target) for target in candidates)
         return tuple(actions)
 
     def _item(self, kind, source, subject, event=None, effect=None, ability_index=0):
@@ -336,10 +357,16 @@ class Game:
         pending = self._pending_triggers
         observers = [(i, self.behavior(i).triggered_abilities())
                      for i in s.zones[Zone.BATTLEFIELD]]
-        observers = [(i, abilities) for i, abilities in observers if abilities]
+        observers = [(i, abilities) for i, abilities in observers
+                     if any(a.event in (event.kind, "self_" + event.kind) for a in abilities)]
+        phase_observers = dict(observers) if event.kind in ("upkeep", "first_main") else None
         for subject in event.subjects:
             types = s.definition(subject).types
-            for i, abilities in observers:
+            if phase_observers is None:
+                matching_observers = observers
+            else:
+                matching_observers = [(subject, phase_observers[subject])] if subject in phase_observers else []
+            for i, abilities in matching_observers:
                 for ability_index, ability in enumerate(abilities):
                     if ability.once_each_turn and (s.turn, i, s.zone_versions[i], ability_index) in self._once_used:
                         continue
@@ -386,7 +413,7 @@ class Game:
                 selected = chooser(self, item, candidates) if chooser and candidates else (
                     candidates[0] if candidates else None)
                 if selected is None:
-                    if item.effect.effect == "return_graveyard_hand":
+                    if item.effect.effect != "exile_enchantment_copy":
                         if candidates:
                             raise ValueError("Mandatory graveyard target required")
                         self.emit("trigger_no_legal_target", item_id=item.item_id)
@@ -409,6 +436,7 @@ class Game:
         creature_ids = set(creatures)
         if creatures:
             self._queue_triggers(RulesEvent("dies", creatures), defer=True)
+        self._queue_triggers(RulesEvent("graveyard_from_battlefield", victims), defer=True)
         if s.outcome:
             return
         for i in victims:
@@ -734,9 +762,11 @@ class Game:
         return self._create_batch(self._token_definition(spec), spec, count, source_id)
 
     def create_copies(self, instance_id: str, count: int, source_id: str):
-        """Copy an authored nonlegendary battlefield object without mutable state.
+        """Copy an authored battlefield object without mutable state.
 
-        Not a generic clone/legend/continuous-effect rules implementation.
+        Only explicitly copy-safe card definitions and known token templates;
+        the supported legend SBA runs before priority. Not a generic clone
+        or continuous-effect rules implementation.
         Must only be invoked by a verified effect handler.
         """
         s = self.state
@@ -746,7 +776,7 @@ class Game:
         if s.outcome:
             return ()
         if not self._copy_supported(instance_id):
-            self.request_review((source_id, instance_id), "Unsupported copy source; verify copiable values and legend rules.")
+            self.request_review((source_id, instance_id), "Unsupported copy source; verify copiable values or attachment rules.")
             return ()
         return self._create_batch(card.definition, card.token_spec, count, source_id,
                                   copied_from=instance_id)
@@ -754,8 +784,10 @@ class Game:
     def _copy_supported(self, instance_id: str) -> bool:
         card = self.state.cards[instance_id]
         d = card.definition
-        return (not d.is_land and instance_id != self.state.commander_id
-                and "Legendary" not in d.supertypes and "Aura" not in d.subtypes
+        # Commander designation belongs to the original instance, never to
+        # its copied definition. Explicitly authored legendary copies use
+        # the same simultaneous entrance and legend-rule SBA as other copies.
+        return (not d.is_land and "Aura" not in d.subtypes
                 and d.layout == "normal" and (card.is_token or self.behavior(instance_id).copyable))
 
     def _graveyard_candidates(self, effect: str) -> tuple[str, ...]:
@@ -763,7 +795,10 @@ class Game:
         return tuple(i for i in s.zones[Zone.GRAVEYARD]
                      if not s.cards[i].is_token and (
                          effect == "return_graveyard_hand" or
-                         ("Enchantment" in s.definition(i).types and
+                         (effect == "return_creature_enchantment_hand" and
+                          bool({"Creature", "Enchantment"} & set(s.definition(i).types))) or
+                         (effect == "return_enchantment_top" and "Enchantment" in s.definition(i).types) or
+                         (effect == "exile_enchantment_copy" and "Enchantment" in s.definition(i).types and
                           "Aura" not in s.definition(i).subtypes)))
 
     def move_card(self, instance_id: str, source: Zone, destination: Zone):
@@ -868,6 +903,44 @@ class Game:
         self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
         self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
 
+    def _pay_mana(self, payment: Payment, source: str):
+        s = self.state
+        for activation in payment.activations:
+            s.permanents[activation.source_id].tapped = True
+            self.emit("mana_activation", source_id=activation.source_id, output=list(activation.output))
+        s.mana_pool = payment.remaining
+        s.mana_spent += sum(payment.spent)
+        self.emit("payment", instance_id=source, spent=list(payment.spent), remaining=list(payment.remaining))
+
+    def _mill_cards(self, source: str, amount: int) -> tuple[str, ...]:
+        s = self.state
+        milled = tuple(s.zones[Zone.LIBRARY][:amount])
+        for i in milled:
+            self.move_card(i, Zone.LIBRARY, Zone.GRAVEYARD)
+            self.emit("mill", source_id=source, instance_id=i)
+            if s.outcome:
+                break
+        return tuple(i for i in milled if i in s.zones[Zone.GRAVEYARD])
+
+    def _return_graveyard(self, effect: str, item: StackItem):
+        s = self.state
+        i = item.target_id
+        if i is None:
+            return
+        if (i not in self._graveyard_candidates(effect) or s.zone_versions[i] != item.target_version):
+            self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
+            return
+        if effect == "return_enchantment_top":
+            self.move_card(i, Zone.GRAVEYARD, Zone.LIBRARY)
+            if not s.outcome:
+                s.zones[Zone.LIBRARY].remove(i)
+                s.zones[Zone.LIBRARY].insert(0, i)
+                self.emit("return_library_top", source_id=item.source_id, target_id=i)
+        else:
+            self.move_card(i, Zone.GRAVEYARD, Zone.HAND)
+            if not s.outcome:
+                self.emit("return_graveyard_hand", source_id=item.source_id, target_id=i)
+
     def _resolve_effect(self, effect: EffectSpec, source: str, item: StackItem):
         s = self.state
         if effect.effect == "draw":
@@ -907,11 +980,39 @@ class Game:
         elif effect.effect == "populate":
             self._populate(source)
         elif effect.effect == "mill":
-            for i in tuple(s.zones[Zone.LIBRARY][:effect.amount]):
-                self.move_card(i, Zone.LIBRARY, Zone.GRAVEYARD)
-                self.emit("mill", source_id=source, instance_id=i)
-                if s.outcome:
-                    break
+            self._mill_cards(source, effect.amount)
+        elif effect.effect == "mill_recover":
+            candidates = self._mill_cards(source, effect.amount)
+            if s.outcome:
+                return
+            spec = effect.mill_recovery
+            payment = plan_payment(ManaCost.parse(spec.mana_cost), self.sources(), s.mana_pool)
+            selected = None
+            if payment is not None and s.life >= spec.life_cost:
+                choose = getattr(self._pilot, "choose_milled_recovery", None)
+                selected = (choose(self, source, candidates, spec.life_cost) if choose and candidates
+                            else candidates[0] if candidates and s.life > spec.life_cost else None)
+            if selected is not None:
+                if selected not in candidates:
+                    raise ValueError("Recovery must select a card milled by this effect")
+                self._pay_mana(payment, source)
+                s.life -= spec.life_cost
+                self.emit("pay_life", source_id=source, amount=spec.life_cost, reason="mill_recovery")
+                self.move_card(selected, Zone.GRAVEYARD, Zone.HAND)
+            self.emit("mill_recovery", source_id=source, milled=list(candidates), selected_id=selected)
+        elif effect.effect == "search_graveyard":
+            # Unrestricted search: if the library is nonempty one card must
+            # be found. Candidates are shown only during this search.
+            candidates = tuple(sorted(s.zones[Zone.LIBRARY], key=lambda i: (s.definition(i).name, i)))
+            choose = getattr(self._pilot, "choose_tutor_graveyard", None)
+            selected = choose(self, source, candidates) if choose and candidates else (candidates[0] if candidates else None)
+            if (candidates and selected not in candidates) or (not candidates and selected is not None):
+                raise ValueError("Unrestricted tutor must find a card if possible")
+            if selected is not None:
+                self.move_card(selected, Zone.LIBRARY, Zone.GRAVEYARD)
+            self.emit("search_graveyard", source_id=source, selected_id=selected)
+            self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
+            self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
         elif effect.effect == "discard":
             for _ in range(min(effect.amount, len(s.zones[Zone.HAND]))):
                 choose = getattr(self._pilot, "discard", None)
@@ -922,9 +1023,8 @@ class Game:
                 self.emit("discard", source_id=source, instance_id=i)
                 if s.outcome:
                     break
-        elif effect.effect == "return_graveyard_hand":
-            if item.target_id is not None:
-                self.move_card(item.target_id, Zone.GRAVEYARD, Zone.HAND)
+        elif effect.effect in ("return_graveyard_hand", "return_creature_enchantment_hand", "return_enchantment_top"):
+            self._return_graveyard(effect.effect, item)
         elif effect.effect == "exile_enchantment_copy":
             self._exile_enchantment_copy(item)
         elif effect.effect in ("add_plus_counters", "add_minus_counters"):
@@ -967,7 +1067,7 @@ class Game:
         s = self.state
         b = self.behavior(i)
         d = s.definition(i)
-        if "Sorcery" in s.definition(i).types:
+        if {"Sorcery", "Instant"} & set(s.definition(i).types):
             for _ in range(b.draw_on_resolve):
                 self.draw(extra=True, source=i)
                 if s.outcome:
@@ -1025,6 +1125,8 @@ class Game:
                     self._resolve_spell(item)
                 elif item.kind == "cycle":
                     self.draw(extra=True, source=item.source_id)
+                elif item.kind == "activation":
+                    self._return_graveyard(item.event, item)
                 else:
                     self._resolve_trigger(item)
             finally:
@@ -1049,13 +1151,27 @@ class Game:
             payment = action.payment
             assert payment is not None
             source = Zone.COMMAND if i in s.zones[Zone.COMMAND] else Zone.HAND
-            for a in payment.activations:
-                s.permanents[a.source_id].tapped = True
-                self.emit("mana_activation", source_id=a.source_id, output=list(a.output))
-            s.mana_pool = payment.remaining
-            s.mana_spent += sum(payment.spent)
-            self.emit("payment", instance_id=i, spent=list(payment.spent),
-                      remaining=list(payment.remaining))
+            self._pay_mana(payment, i)
+            if action.kind == "activate":
+                spec = self.behavior(i).activation
+                item = replace(self._item("activation", i, i, event=spec.effect),
+                               target_id=action.target_id, target_version=s.zone_versions[action.target_id])
+                if spec.tap_source:
+                    s.permanents[i].tapped = True
+                if spec.exile_source:
+                    s.move(i, Zone.BATTLEFIELD, Zone.EXILE)
+                    self.emit("zone_move", instance_id=i, source="battlefield", destination="exile",
+                              zone_version=s.zone_versions[i], reason="activation_cost")
+                    if i == s.commander_id:
+                        self._commander_pending = (Zone.EXILE, s.zone_versions[i])
+                self.emit("activate", instance_id=i, target_id=action.target_id, effect=spec.effect,
+                          tap_source=spec.tap_source, exile_source=spec.exile_source)
+                self.stack.append(item)
+                self.emit("stack_push", item_id=item.item_id, stack_kind="activation", source_id=i)
+                self._priority_boundary()
+                self.resolve_stack()
+                s.assert_invariants()
+                return
             if action.kind == "cycle":
                 s.move(i, Zone.HAND, Zone.GRAVEYARD)
                 self.emit("cycle", instance_id=i, name=d.name)
@@ -1130,6 +1246,7 @@ class Game:
         if not 1 <= turns <= 20 or not 1 <= action_limit <= 1000:
             raise ValueError("Invalid run limits")
         s = self.state
+        self._pilot = pilot
         for turn in range(1, turns + 1):
             s.turn, s.lands_played = turn, 0
             self._once_used.clear()
@@ -1138,8 +1255,9 @@ class Game:
             for permanent in s.permanents.values():
                 permanent.tapped = False
             self.enter_phase(Phase.UPKEEP)
-            self.enter_phase(Phase.DRAW)
-            self.draw()
+            if not s.outcome:
+                self.enter_phase(Phase.DRAW)
+                self.draw()
             if not s.outcome:
                 self._main(Phase.MAIN1, pilot, action_limit)
             if not s.outcome:
@@ -1175,7 +1293,7 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 6, "checkpoint": "M1-advanced-lands",
+        return {"schema_version": 7, "checkpoint": "M1-graveyard",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

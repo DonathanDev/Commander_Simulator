@@ -43,3 +43,7 @@ The first handwritten handler pass supports 37 named cards in the four-player so
 ## M1 checkpoint I — advanced land mechanics
 
 13 more actual land handlers now support conditional tapped entry, life and reveal choices, basic-land requirements, mandatory bounce, scry 1 and main-phase cycling. Replay schema v6 and development pilot v3 record choices and life payments. See [checkpoint I](docs/DEVELOPMENT.md#m1-checkpoint-i--advanced-land-entry-bounce-scry-and-cycling). 59/100 historical Anikthea cards are now supported within the solo rules scope, including 32/35 land slots; real-deck preflight remains strict.
+
+## M1 checkpoint J — graveyard and recursion
+
+Six additional actual card handlers support upkeep/first-main triggers, library-to-graveyard tutoring, conditional mill recovery, targeted graveyard recursion, activated abilities and enchantment departure triggers. Explicitly supported legendary copies now obey the legend rule without inheriting commander designation. Replay schema v7 and development pilot v4 add the related events and choices. See [checkpoint J](docs/DEVELOPMENT.md#m1-checkpoint-j--graveyard-phase-triggers-and-targeted-recursion). Historical coverage is 65/100 physical cards (33/35 land slots); full-deck preflight still rejects uncovered behavior. Aura copies, mass return and general priority remain gated.
