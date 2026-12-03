@@ -1,6 +1,6 @@
 """Pure, deterministic payment planning for fixed generic and WUBRGC costs.
 
-A source may be activated at most once per plan. Only unconditional
+A source may be activated at most once per plan. Unconditional and {1}-cost
 tap-based mana abilities are represented here; other activation costs,
 restrictions, phyrexian, monocolored hybrid (twobrid), snow and X require
 future rules support. Ordinary two-color hybrid symbols are supported.
@@ -94,11 +94,12 @@ class ManaSource:
     creature: bool = False
     summoning_sick: bool = False
     haste: bool = False
+    paid_options: tuple[Vector, ...] = ()
 
     def __post_init__(self):
-        if not self.source_id or not self.options:
+        if not self.source_id or not (self.options or self.paid_options):
             raise ValueError("Mana source needs an ID and output options")
-        for option in self.options:
+        for option in (*self.options, *self.paid_options):
             _validate(option)
             if not sum(option):
                 raise ValueError("Mana activation must produce mana")
@@ -111,6 +112,7 @@ class ManaSource:
 class Activation:
     source_id: str
     output: Vector
+    input_mana: Vector = ZERO
 
 @dataclass(frozen=True)
 class Payment:
@@ -129,6 +131,8 @@ def plan_payment(cost: ManaCost, sources: tuple[ManaSource, ...],
     if len({s.source_id for s in sources}) != len(sources):
         raise ValueError("Duplicate mana source ID")
     available = sorted((s for s in sources if s.available), key=lambda s: s.source_id)
+    if any(s.paid_options for s in available):
+        return _plan_paid(cost, available, pool)
     caps = tuple(n + cost.generic for n in cost.color_needs)
     requirements = cost.requirement_options()
 
@@ -185,3 +189,87 @@ def plan_payment(cost: ManaCost, sources: tuple[ManaSource, ...],
         remaining_generic -= amount
     remaining = tuple(n - use for n, use in zip(generated, spent))
     return Payment(activations, tuple(spent), remaining)
+
+
+def _plan_paid(cost: ManaCost, sources: list[ManaSource], pool: Vector) -> Payment | None:
+    """Exact sequential search for the bounded {1}, tap mana ability subset.
+
+    Free sources can be activated before any paid source without reducing
+    feasibility. Enumerate their output states, then search unused paid
+    sources in legal activation order, spending an existing mana first.
+    No source may pay for its own activation or be activated twice.
+    """
+    paid = [s for s in sources if s.paid_options]
+    free = [s for s in sources if not s.paid_options]
+    requirements = cost.requirement_options()
+
+    def score(acts, values, flexibility):
+        return (len(acts), flexibility, sum(values),
+                tuple((a.source_id, a.output, a.input_mana) for a in acts))
+
+    def flex(source):
+        return len(set(source.options)) + len(set(source.paid_options))
+
+    # Retain exact mana amounts: surplus can fund a later activation.
+    states = {pool: ((), 0)}
+    for source in free:
+        updated = dict(states)
+        for values, (acts, flexibility) in states.items():
+            for option in sorted(set(source.options)):
+                new = _add(values, option)
+                candidate = (acts + (Activation(source.source_id, option),),
+                             flexibility + flex(source))
+                old = updated.get(new)
+                if old is None or score(candidate[0], new, candidate[1]) < score(old[0], new, old[1]):
+                    updated[new] = candidate
+        states = updated
+
+    best = None
+    best_score = None
+    seen = {}
+
+    def visit(values, acts, flexibility, mask):
+        nonlocal best, best_score
+        rank = score(acts, values, flexibility)
+        key = (values, mask)
+        if key in seen and seen[key] <= rank:
+            return
+        seen[key] = rank
+        if best_score is not None and len(acts) > best_score[0]:
+            return
+        if sum(values) >= cost.total:
+            required = next((r for r in requirements
+                             if all(v >= n for v, n in zip(values, r))), None)
+            if required is not None:
+                if best_score is None or rank < best_score:
+                    spent = list(required)
+                    generic = cost.generic
+                    for i in sorted(range(6), key=lambda i: (i != 5, -(values[i] - spent[i]), i)):
+                        n = min(generic, values[i] - spent[i])
+                        spent[i] += n
+                        generic -= n
+                    best = Payment(acts, tuple(spent), tuple(v-n for v,n in zip(values,spent)))
+                    best_score = rank
+                return
+        if best_score is not None and len(acts) >= best_score[0]:
+            return
+        for i, source in enumerate(paid):
+            bit = 1 << i
+            if mask & bit:
+                continue
+            for option in sorted(set(source.options)):
+                visit(_add(values, option), acts + (Activation(source.source_id, option),),
+                      flexibility + flex(source), mask | bit)
+            for color, amount in enumerate(values):
+                if amount == 0:
+                    continue
+                payment = mana(SYMBOLS[color])
+                after_cost = tuple(v-n for v,n in zip(values,payment))
+                for option in sorted(set(source.paid_options)):
+                    visit(_add(after_cost, option),
+                          acts + (Activation(source.source_id, option, payment),),
+                          flexibility + flex(source), mask | bit)
+
+    for values, (acts, flexibility) in sorted(states.items()):
+        visit(values, acts, flexibility, 0)
+    return best
