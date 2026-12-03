@@ -100,7 +100,7 @@ class DevelopmentPilot:
                 return 85 if sum(values) >= 7 or (len(values) >= 3 and sum(values) >= 3) else -1
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
-            if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
+            if (b.mana_options or b.paid_mana_options or b.mana_count_type or b.reduce_type or b.land_aura
                     or b.extra_land_plays or b.all_basic_land_types or b.land_mana_echo or b.play_lands_from_top
                     or any(e.effect == "search_land" for e in b.resolve_effects)
                     or any(e.effect == "search_land" for t in b.triggered_abilities() for e in t.effects())):
@@ -216,7 +216,7 @@ class DevelopmentPilot:
         supply = [0] * 5
         for source in game.sources():
             for n in range(5):
-                supply[n] += max(option[n] for option in source.options)
+                supply[n] += max(option[n] for option in (*source.options, *source.paid_options))
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
 
     def choose_tutor_enchantment(self, game, source, candidates):
