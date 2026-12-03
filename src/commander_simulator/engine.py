@@ -1596,7 +1596,10 @@ class Game:
                 raise ValueError("Illegal mana ability output")
             used.add(i)
             pool = tuple(v - n + o for v,n,o in zip(pool,input_mana,activation.output))
-        if (any(n < 0 or n > v for n,v in zip(payment.spent,pool))
+        if (len(payment.spent) != 6 or len(payment.remaining) != 6
+                or any(type(n) is not int or n < 0 or n > v
+                       for n, v in zip(payment.spent, pool))
+                or any(type(n) is not int or n < 0 for n in payment.remaining)
                 or tuple(v-n for v,n in zip(pool,payment.spent)) != payment.remaining):
             raise ValueError("Inconsistent mana payment")
         for activation in payment.activations:

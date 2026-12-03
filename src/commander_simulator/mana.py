@@ -210,19 +210,45 @@ def _plan_paid(cost: ManaCost, sources: list[ManaSource], pool: Vector) -> Payme
     def flex(source):
         return len(set(source.options)) + len(set(source.paid_options))
 
-    # Retain exact mana amounts: surplus can fund a later activation.
-    states = {pool: ((), 0)}
+    # A color can be needed for its fixed/hybrid pips, all generic pips,
+    # and at most one input per remaining paid source. Surplus beyond
+    # that bound cannot change feasibility; retain the actual amounts
+    # in the winning record for payment and replay.
+    needs = cost.color_needs
+
+    def capped(values, remaining_paid):
+        return tuple(min(v, need + cost.generic + remaining_paid)
+                     for v, need in zip(values, needs))
+
+    def payable(values):
+        return sum(values) >= cost.total and any(
+            all(v >= n for v, n in zip(values, required))
+            for required in requirements)
+
+    # Each useful free activation supplies at least one unit ultimately
+    # consumed by the spell or a paid activation. A shorter already
+    # feasible free-only plan also bounds the number of activations.
+    max_free = cost.total + len(paid)
+    states = {capped(pool, len(paid)): (pool, (), 0)}
+    if payable(pool):
+        max_free = 0
     for source in free:
         updated = dict(states)
-        for values, (acts, flexibility) in states.items():
+        for values, acts, flexibility in states.values():
+            if len(acts) >= max_free or payable(values):
+                continue
             for option in sorted(set(source.options)):
                 new = _add(values, option)
-                candidate = (acts + (Activation(source.source_id, option),),
-                             flexibility + flex(source))
-                old = updated.get(new)
-                if old is None or score(candidate[0], new, candidate[1]) < score(old[0], new, old[1]):
-                    updated[new] = candidate
-        states = updated
+                new_acts = acts + (Activation(source.source_id, option),)
+                new_flex = flexibility + flex(source)
+                state = capped(new, len(paid))
+                old = updated.get(state)
+                if old is None or score(new_acts, new, new_flex) < score(old[1], old[0], old[2]):
+                    updated[state] = (new, new_acts, new_flex)
+                if payable(new):
+                    max_free = min(max_free, len(new_acts))
+        states = {key: record for key, record in updated.items()
+                  if len(record[1]) <= max_free}
 
     best = None
     best_score = None
@@ -231,7 +257,7 @@ def _plan_paid(cost: ManaCost, sources: list[ManaSource], pool: Vector) -> Payme
     def visit(values, acts, flexibility, mask):
         nonlocal best, best_score
         rank = score(acts, values, flexibility)
-        key = (values, mask)
+        key = (capped(values, len(paid) - mask.bit_count()), mask)
         if key in seen and seen[key] <= rank:
             return
         seen[key] = rank
@@ -270,6 +296,7 @@ def _plan_paid(cost: ManaCost, sources: list[ManaSource], pool: Vector) -> Payme
                           acts + (Activation(source.source_id, option, payment),),
                           flexibility + flex(source), mask | bit)
 
-    for values, (acts, flexibility) in sorted(states.items()):
+    for values, acts, flexibility in sorted(
+            states.values(), key=lambda record: score(record[1], record[0], record[2])):
         visit(values, acts, flexibility, 0)
     return best
