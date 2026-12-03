@@ -683,3 +683,29 @@ class ActualSnapshotTests(unittest.TestCase):
         g.resolve_stack()
         self.assertFalse(g.opponent_entry_tapped(("Creature",)))
         self.assertEqual(g.opponent_attack_tax(),6+3*8)
+
+    def test_actual_prairie_and_composer(self):
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Sungrass Prairie", "Composer of Spring", "Forest", "Wild Growth",
+                 "Sythis, Harvest's Hand", "Plains", "Swamp")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()), c.audit)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main)
+        g.state.turn = 4
+        g.enter_phase(Phase.MAIN1)
+        prairie, composer, forest, aura, sythis, plains, swamp = g.state.zones[Zone.HAND]
+        g.state.move(prairie, Zone.HAND, Zone.BATTLEFIELD)
+        src = next(s for s in g.sources() if s.source_id == prairie)
+        self.assertEqual(src.options, ())
+        self.assertEqual(src.paid_options, (mana("G","W"),))
+        self.assertFalse(any(a.kind=="cast" and a.instance_id==sythis for a in g.legal_actions()))
+        g.state.move(forest, Zone.HAND, Zone.BATTLEFIELD)
+        g.execute(next(a for a in g.legal_actions() if a.kind=="cast" and a.instance_id==sythis))
+        self.assertIn(sythis, g.state.permanents)
+        g.state.move(composer, Zone.HAND, Zone.BATTLEFIELD)
+        g.state.mana_pool = mana("G")
+        g.execute(next(a for a in g.legal_actions() if a.kind=="cast" and a.instance_id==aura))
+        self.assertIn(plains, g.state.permanents)
+        self.assertTrue(g.state.permanents[plains].tapped)
+        self.assertEqual(g.state.lands_played, 0)
