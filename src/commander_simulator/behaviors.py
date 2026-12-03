@@ -92,12 +92,15 @@ class ActivationSpec:
     effect: str
     tap_source: bool = False
     exile_source: bool = False
+    sacrifice_other_enchantment: bool = False
 
     def __post_init__(self):
         ManaCost.parse(self.mana_cost)
         if (type(self.tap_source) is not bool or type(self.exile_source) is not bool
-                or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land"}
-                or (self.tap_source or self.exile_source if self.effect == "animate_land"
+                or type(self.sacrifice_other_enchantment) is not bool
+                or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land", "self_indestructible"}
+                or self.sacrifice_other_enchantment != (self.effect == "self_indestructible")
+                or (self.tap_source or self.exile_source if self.effect in {"animate_land", "self_indestructible"}
                     else self.tap_source == self.exile_source)):
             raise ValueError("Unsupported activation")
 
@@ -229,6 +232,9 @@ class Behavior:
     animation: AnimationSpec | None = None
     pt_count_subtype: str | None = None
     uncounterable_types: tuple[str, ...] = ()
+    land_mana_echo: bool = False
+    reduce_by_noncreature_enchantment_mv: bool = False
+    trample: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.uncounterable_types, tuple)
@@ -252,7 +258,8 @@ class Behavior:
         if self.land_aura is not None and not isinstance(self.land_aura, LandAuraSpec):
             raise ValueError("Invalid land Aura specification")
         if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
-                                              self.indestructible)):
+                                              self.indestructible, self.trample, self.land_mana_echo,
+                                              self.reduce_by_noncreature_enchantment_mv)):
             raise ValueError("Invalid keyword flag")
         if not isinstance(self.anthems, tuple) or any(not isinstance(a, AnthemSpec) for a in self.anthems):
             raise ValueError("Invalid anthem specification")

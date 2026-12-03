@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 61)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 63)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -439,6 +439,41 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertIn("Zombie",g.state.definition(token).subtypes)
         self.assertFalse(any(e["kind"]=="destroy_batch" for e in g.events))
 
+    def test_actual_wake_behemoth_and_anikthea_copy_costs(self):
+        from commander_simulator.characteristics import battlefield_characteristics
+        from commander_simulator.mana import ManaCost
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Mirari's Wake", "Nyxborn Behemoth", "Forest", "Plains", "Swamp",
+                 "Enchantress's Presence", "Wild Growth")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main, combat=True)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        wake, beast = ids["Mirari's Wake"], ids["Nyxborn Behemoth"]
+        g.state.move(wake, Zone.HAND, Zone.GRAVEYARD)
+        for n in ("Forest", "Plains", "Swamp", "Enchantress's Presence"):
+            g.state.move(ids[n], Zone.HAND, Zone.BATTLEFIELD)
+        g.state.move(ids["Wild Growth"], Zone.HAND, Zone.BATTLEFIELD,
+                     attached_to=ids["Plains"], attached_to_version=g.state.zone_versions[ids["Plains"]])
+        g.state.mana_pool = mana("W","B","G","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == g.state.commander_id))
+        token, = (i for i in g.state.permanents if g.state.cards[i].is_token)
+        self.assertEqual(g.state.definition(token).name, "Mirari's Wake")
+        self.assertEqual(battlefield_characteristics(g)[token].power,4)
+        self.assertEqual(g.casting_cost(beast), ManaCost.parse("{6}{G}{G}"))
+        self.assertEqual(set(next(s.options for s in g.sources() if s.source_id==ids["Plains"])),
+                         {mana("W","W","G")})
+        g.state.mana_pool = mana(*("G",)*8)
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==beast))
+        self.assertEqual(battlefield_characteristics(g)[beast].power,11)
+        g.state.mana_pool = mana("G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==beast and a.sacrifice_id==token))
+        self.assertIn(token,g.state.ceased_tokens)
+        self.assertEqual(battlefield_characteristics(g)[beast].power,10)
+        self.assertIn("indestructible",battlefield_characteristics(g)[beast].keywords)
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -452,4 +487,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],10)
+        self.assertEqual(a["schema_version"],11)

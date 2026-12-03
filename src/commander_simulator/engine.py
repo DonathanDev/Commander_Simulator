@@ -21,6 +21,7 @@ class Action:
     payment: Payment | None = None
     target_id: str | None = None
     chosen_color: str | None = None
+    sacrifice_id: str | None = None
 
 class UnsupportedCardError(ValueError):
     """Structured preflight failure; safe to hand to a separate reviewer."""
@@ -85,7 +86,8 @@ class Game:
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
                         or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation
-                        or b.animation or b.pt_count_subtype or b.uncounterable_types):
+                        or b.animation or b.pt_count_subtype or b.uncounterable_types
+                        or b.land_mana_echo or b.trample):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -281,6 +283,7 @@ class Game:
         effective = battlefield_types(self)
         all_types = self._all_basic_types_active()
         bonuses = self._attached_land_bonuses(all_types)
+        echoes = sum(self.behavior(i).land_mana_echo for i in battlefield)
         for i in battlefield:
             b = self.behavior(i)
             options = b.mana_options
@@ -293,6 +296,22 @@ class Game:
                 types = BASIC_LAND_TYPES if all_types else s.definition(i).subtypes
                 options = tuple(sorted(set(options) | {
                     mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5]) if t in types}))
+                # Wake-like triggered mana abilities see only the output of
+                # the land's activation, never another triggered mana bonus.
+                if echoes:
+                    expanded = set()
+                    for base in options:
+                        produced = tuple(n for n, amount in enumerate(base) if amount)
+                        if len(produced) == 1:
+                            expanded.add(tuple(v + (echoes if n == produced[0] else 0)
+                                               for n, v in enumerate(base)))
+                        else:
+                            choices = {base}
+                            for _ in range(echoes):
+                                choices = {tuple(v + (n == color) for n, v in enumerate(option))
+                                           for option in choices for color in produced}
+                            expanded.update(choices)
+                    options = tuple(sorted(expanded))
                 # Each triggered mana bonus resolves with the same activation.
                 # Deduplicate as we go, not after expanding all combinations.
                 for choices in bonuses.get(i, ()):
@@ -305,6 +324,22 @@ class Game:
                     summoning_sick=s.permanents[i].entered_turn == s.turn,
                     haste="haste" in stats[i].keywords if i in stats else b.haste))
         return tuple(sources)
+
+    def casting_cost(self, instance_id: str) -> ManaCost:
+        """Compute the total cost against current effective battlefield types."""
+        s = self.state
+        d = s.definition(instance_id)
+        cost = d.fixed_cost()
+        if instance_id in s.zones[Zone.COMMAND]:
+            cost = cost.add_generic(2 * s.commander_casts)
+        reduction = sum(self.behavior(j).reduce_generic for j in s.permanents
+                        if self.behavior(j).reduce_type in d.types)
+        if self.behavior(instance_id).reduce_by_noncreature_enchantment_mv:
+            reduction += sum(s.definition(j).fixed_cost().total
+                             for j, types in battlefield_types(self).items()
+                             if "Enchantment" in types and "Creature" not in types
+                             and s.definition(j).mana_cost is not None)
+        return cost.reduce_generic(reduction)
 
     def legal_actions(self) -> tuple[Action, ...]:
         s = self.state
@@ -328,15 +363,9 @@ class Game:
                     if payments[cost] is not None:
                         actions.append(Action("cycle", i, payments[cost]))
                 continue
-            cost = d.fixed_cost()
-            if i in s.zones[Zone.COMMAND]:
-                if i != s.commander_id:
-                    continue
-                cost = cost.add_generic(2 * s.commander_casts)
-            reduction = sum(self.behavior(j).reduce_generic
-                            for j in s.zones[Zone.BATTLEFIELD]
-                            if self.behavior(j).reduce_type in d.types)
-            cost = cost.reduce_generic(reduction)
+            if i in s.zones[Zone.COMMAND] and i != s.commander_id:
+                continue
+            cost = self.casting_cost(i)
             if cost not in payments:
                 payments[cost] = plan_payment(cost, sources, s.mana_pool)
             payment = payments[cost]
@@ -358,14 +387,21 @@ class Game:
                 (i in effective and s.permanents[i].entered_turn == s.turn
                  and "haste" not in effective[i].keywords)):
                 continue
-            candidates = (tuple(j for j in s.permanents if s.definition(j).is_land)
-                          if spec.effect == "animate_land" else self._graveyard_candidates(spec.effect))
+            if spec.sacrifice_other_enchantment:
+                candidates = tuple(j for j, types in battlefield_types(self).items()
+                                   if j != i and "Enchantment" in types)
+            else:
+                candidates = (tuple(j for j in s.permanents if s.definition(j).is_land)
+                              if spec.effect == "animate_land" else self._graveyard_candidates(spec.effect))
             if not candidates:
                 continue
             eligible = tuple(source for source in sources if not (spec.tap_source and source.source_id == i))
             payment = plan_payment(ManaCost.parse(spec.mana_cost), eligible, s.mana_pool)
             if payment is not None:
-                actions.extend(Action("activate", i, payment, target) for target in candidates)
+                if spec.sacrifice_other_enchantment:
+                    actions.extend(Action("activate", i, payment, sacrifice_id=j) for j in candidates)
+                else:
+                    actions.extend(Action("activate", i, payment, target) for target in candidates)
                 if spec.effect == "animate_land":
                     # Preserve a target for combat when another legal payment
                     # exists; still allow plans that tap the target itself.
@@ -587,13 +623,22 @@ class Game:
             if not (reasons or cancel or prior_commander or ceased):
                 break
         if not s.outcome:
+            echoes = tuple(i for i in s.permanents if self.behavior(i).land_mana_echo)
+            if len(echoes) > 12:
+                multi = tuple(i for i in s.permanents if s.definition(i).is_land and
+                              any(sum(v > 0 for v in option) > 1 for option in self.behavior(i).mana_options))
+                if multi:
+                    self.request_review((*multi, *echoes), "Too many selectable land mana echoes for bounded payment planning")
+                    return
             flexible = {}
             for i, p in s.permanents.items():
                 aura = self.behavior(i).land_aura
                 if aura is not None and len(aura.bonus_options) > 1:
                     flexible.setdefault(p.attached_to, []).append(i)
             for host, ids in flexible.items():
-                if len(ids) > 12:
+                multi_output = any(sum(v > 0 for v in option) > 1
+                                   for option in self.behavior(host).mana_options)
+                if len(ids) + (len(echoes) if multi_output else 0) > 12:
                     self.request_review((host, *ids), "Too many independently selectable Aura mana bonuses for bounded payment planning")
                     return
 
@@ -1356,6 +1401,12 @@ class Game:
                 elif item.kind == "activation":
                     if item.event == "animate_land":
                         self._animate_land(item)
+                    elif item.event == "self_indestructible":
+                        i = item.source_id
+                        if i in self.state.permanents and self.state.zone_versions[i] == item.source_version:
+                            p = self.state.permanents[i]
+                            p.temporary_keywords = tuple(sorted(set(p.temporary_keywords) | {"indestructible"}))
+                            self.emit("temporary_keyword", instance_id=i, keyword="indestructible")
                     else:
                         self._return_graveyard(item.event, item)
                 else:
@@ -1382,11 +1433,12 @@ class Game:
             payment = action.payment
             assert payment is not None
             source = Zone.COMMAND if i in s.zones[Zone.COMMAND] else Zone.HAND
+            locked_cost = self.casting_cost(i) if action.kind == "cast" else None
             self._pay_mana(payment, i)
             if action.kind == "activate":
                 spec = self.behavior(i).activation
                 item = replace(self._item("activation", i, i, event=spec.effect),
-                               target_id=action.target_id, target_version=s.zone_versions[action.target_id])
+                               target_id=action.target_id, target_version=s.zone_versions[action.target_id] if action.target_id is not None else None)
                 if spec.tap_source:
                     s.permanents[i].tapped = True
                 if spec.exile_source:
@@ -1395,8 +1447,15 @@ class Game:
                               zone_version=s.zone_versions[i], reason="activation_cost")
                     if i == s.commander_id:
                         self._commander_pending = (Zone.EXILE, s.zone_versions[i])
+                if action.sacrifice_id is not None:
+                    victim = action.sacrifice_id
+                    self._move_to_graveyard_batch((victim,), {victim: "sacrifice_cost"})
+                    if s.outcome:
+                        return
+                    self.emit("sacrifice", instance_id=victim, source_id=i, reason="activation_cost")
                 self.emit("activate", instance_id=i, target_id=action.target_id, effect=spec.effect,
-                          tap_source=spec.tap_source, exile_source=spec.exile_source)
+                          tap_source=spec.tap_source, exile_source=spec.exile_source,
+                          sacrifice_id=action.sacrifice_id)
                 self.stack.append(item)
                 self.emit("stack_push", item_id=item.item_id, stack_kind="activation", source_id=i)
                 self._priority_boundary()
@@ -1419,7 +1478,8 @@ class Game:
             if source == Zone.COMMAND:
                 s.commander_casts += 1
             self.emit("cast", instance_id=i, name=d.name, origin=source.value,
-                      target_id=action.target_id, uncounterable=self.spell_is_uncounterable(i))
+                      target_id=action.target_id, uncounterable=self.spell_is_uncounterable(i),
+                      locked_cost=asdict(locked_cost))
             item = self._item("spell", i, i)
             if action.target_id is not None:
                 item = replace(item, target_id=action.target_id,
@@ -1525,7 +1585,7 @@ class Game:
         stats = battlefield_characteristics(self)
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
-        return {"schema_version": 10, "checkpoint": "M1-modal-temporary",
+        return {"schema_version": 11, "checkpoint": "M1-dynamic-mana-costs",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

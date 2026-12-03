@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v7"
+    name = "development-v8"
 
     def choose(self, game, actions):
         if not actions:
@@ -19,6 +19,9 @@ class DevelopmentPilot:
                 tapped = game.land_would_enter_tapped(action.instance_id)
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
             if action.kind == "activate":
+                if b.activation.sacrifice_other_enchantment:
+                    # No opponent response windows yet: avoid speculative sacrifices.
+                    return -1
                 if b.activation.effect == "animate_land":
                     from .game_state import Phase
                     from .characteristics import battlefield_characteristics
@@ -62,7 +65,7 @@ class DevelopmentPilot:
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
             if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
-                    or b.extra_land_plays or b.all_basic_land_types
+                    or b.extra_land_plays or b.all_basic_land_types or b.land_mana_echo
                     or any(e.effect == "search_land" for e in b.resolve_effects)
                     or any(e.effect == "search_land" for t in b.triggered_abilities() for e in t.effects())):
                 return 70
@@ -77,6 +80,8 @@ class DevelopmentPilot:
             # Prefer a land that will still be untapped after paying for
             # its Aura, and a chosen color that helps current hand spells.
             if action.kind == "activate":
+                if action.sacrifice_id is not None:
+                    return -score(action), 0, 0, action.instance_id, action.sacrifice_id, ""
                 target = game.behavior(action.target_id)
                 return -score(action), 0, -target.token_multiplier, action.instance_id, action.target_id, ""
             if action.target_id is not None:

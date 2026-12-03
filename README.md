@@ -59,3 +59,7 @@ Starfield of Nyx, Boon of the Spirit Realm and Hallowed Haunting now support bou
 ## M1 checkpoint M — modal triggers and temporary effects
 
 Felidar Retreat, Cacophony Unleashed and Destiny Spinner add stack-time modal choices, landfall, cast-dependent destruction, temporary animation and keyword effects, and bounded timestamp ordering with Starfield of Nyx. Replay schema v10 records the new state and events. See [checkpoint M](docs/DEVELOPMENT.md#m1-checkpoint-m--modal-triggers-and-temporary-effects). Historical coverage is 72/100 cards; 28 slots remain gated. Opposing counterspells, blocking and general continuous effects remain unimplemented.
+
+## M1 checkpoint N — dynamic mana and casting costs
+
+Mirari's Wake adds land-output-dependent mana bonuses and an anthem; Nyxborn Behemoth adds effective-type-based mana-value discounts, non-targeted sacrifice costs and temporary indestructibility. Replay schema v11 records locked spell costs and sacrifice choices. See [checkpoint N](docs/DEVELOPMENT.md#m1-checkpoint-n--dynamic-mana-and-casting-costs). Historical coverage is 74/100 physical cards; 26 slots remain gated. General instant-speed responses remain unsupported.
