@@ -1,0 +1,182 @@
+"""Reviewed, handwritten real-card handlers for the four-player solo goldfish.
+
+No behavior is inferred from Oracle text. A changed rulebook or card evidence
+invalidates promotion until reviewed. Coverage is for the declared solo
+auto-pass/unblocked scope, not complete multiplayer implementation.
+"""
+from dataclasses import dataclass, replace
+import hashlib
+import json
+from pathlib import Path
+
+from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, TokenSpec, TriggerSpec
+from .cards import CardCatalog, Coverage
+from .characteristics import AnthemSpec
+from .knowledge.repository import KnowledgeRepository
+from .mana import mana
+from .scryfall import EvidenceCatalog
+
+RULEBOOK_SHA256 = "246474f2a742c142225cb82e72ce3e9987e6e5602a3817a859b0c2757f83d360"
+SCOPE = "four-player solo goldfish, three inert opponents, auto-pass, optional unblocked combat"
+MANIFEST = Path(__file__).with_name("curated_manifest.json")
+
+def _options(colors):
+    return tuple(mana(c) for c in colors)
+
+def _search(*subtypes, basic=False, tapped=False):
+    return Behavior(resolve_effects=(EffectSpec("search_land",
+        land_search=LandSearchSpec(basic_only=basic, subtypes=subtypes, enters_tapped=tapped)),))
+
+def _aura(*symbols):
+    return Behavior(land_aura=LandAuraSpec(bonus_options=(mana(*symbols),)))
+
+PEGASUS = TokenSpec("Pegasus", ("Creature",), ("W",), 2, 2, ("Pegasus",))
+ANGEL = TokenSpec("Angel", ("Creature",), ("W",), 4, 4, ("Angel",))
+
+def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]:
+    """Explicit definitions; commander-color mana is bound to this deck."""
+    result = {
+        "Forest": Behavior(), "Plains": Behavior(), "Swamp": Behavior(),
+        "Island": Behavior(), "Mountain": Behavior(),
+        "Bountiful Promenade": Behavior(mana_options=_options("GW")),
+        "Undergrowth Stadium": Behavior(mana_options=_options("BG")),
+        "Sandsteppe Citadel": Behavior(mana_options=_options("WBG"), enters_tapped=True),
+        "Sol Ring": Behavior(mana_options=(mana("C", "C"),)),
+        "Farseek": _search("Plains", "Island", "Swamp", "Mountain", tapped=True),
+        "Nature's Lore": _search("Forest"),
+        "Rampant Growth": _search(basic=True, tapped=True),
+        "Wild Growth": _aura("G"),
+        "Overgrowth": _aura("G", "G"),
+        "Fertile Ground": Behavior(land_aura=LandAuraSpec(bonus_options=_options("WUBRG"))),
+        "Utopia Sprawl": Behavior(land_aura=LandAuraSpec(land_subtype="Forest", choose_color=True)),
+        "Dryad of the Ilysian Grove": Behavior(extra_land_plays=1, all_basic_land_types=True, copyable=True),
+        "Sanctum Weaver": Behavior(mana_count_type="Enchantment", mana_count_colors=tuple("WUBRG"), copyable=True),
+        "Herald of the Pantheon": Behavior(reduce_type="Enchantment", reduce_generic=1,
+            triggers=(TriggerSpec("cast", "gain_life", "Enchantment"),)),
+        "Jukai Naturalist": Behavior(reduce_type="Enchantment", reduce_generic=1, lifelink=True, copyable=True),
+        "Sythis, Harvest's Hand": Behavior(triggers=(
+            TriggerSpec("cast", "gain_life", "Enchantment", then=(EffectSpec("draw"),)),)),
+        "Mesa Enchantress": Behavior(triggers=(TriggerSpec("cast", "draw", "Enchantment", optional=True),)),
+        "Verduran Enchantress": Behavior(triggers=(TriggerSpec("cast", "draw", "Enchantment", optional=True),)),
+        "Satyr Enchanter": Behavior(draw_on_cast_type="Enchantment"),
+        "Enchantress's Presence": Behavior(draw_on_cast_type="Enchantment", copyable=True),
+        "Eidolon of Blossoms": Behavior(draw_on_enter_type="Enchantment", copyable=True),
+        "Setessan Champion": Behavior(triggers=(TriggerSpec("enter", "add_plus_counters", "Enchantment",
+            then=(EffectSpec("draw"),)),)),
+        "Doubling Season": Behavior(token_multiplier=2, counter_multiplier=2, copyable=True),
+        "Parallel Lives": Behavior(token_multiplier=2, copyable=True),
+        "Anointed Procession": Behavior(token_multiplier=2, copyable=True),
+        "Archon of Sun's Grace": Behavior(lifelink=True, anthems=(AnthemSpec(subject_subtype="Pegasus",
+            keywords=("lifelink",)),), triggers=(TriggerSpec("enter", "create_token", "Enchantment", token=PEGASUS),)),
+        "Sigil of the Empty Throne": Behavior(triggers=(TriggerSpec("cast", "create_token", "Enchantment", token=ANGEL),),
+            copyable=True),
+        "Song of the Worldsoul": Behavior(triggers=(TriggerSpec("cast", "populate"),), copyable=True),
+        "Ondu Spiritdancer": Behavior(triggers=(TriggerSpec("enter", "copy_subject", "Enchantment",
+            optional=True, once_each_turn=True),)),
+        "Anikthea, Hand of Erebos": Behavior(triggers=(TriggerSpec("self_enter", "exile_enchantment_copy"),
+            TriggerSpec("self_attack", "exile_enchantment_copy"))),
+    }
+    # A colorless commander gives these cards no usable mana ability; a
+    # colorless Command Tower is outside the current land preflight contract.
+    if commander_colors:
+        for name in ("Arcane Signet", "Command Tower"):
+            result[name] = Behavior(mana_options=_options(commander_colors))
+    return result
+
+
+def evidence_digest(record: dict) -> str:
+    """Pin rules-bearing fields, excluding printing identifiers and art."""
+    keys = ("oracle_id", "name", "layout", "mana_cost", "type_line", "oracle_text",
+            "color_identity", "colors", "keywords", "power", "toughness", "loyalty",
+            "defense", "card_faces", "rulings")
+    payload = {key: record[key] for key in keys if key in record}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class CuratedCatalog:
+    catalog: CardCatalog
+    behaviors: dict[str, Behavior]
+    audit: dict[str, str]
+    source_revision: str
+
+
+def build_curated(repository: KnowledgeRepository, names: tuple[str, ...], commander: str) -> CuratedCatalog:
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    if manifest["schema_version"] != 1:
+        raise ValueError("Unsupported curated manifest schema")
+    checked = repository.audit(tuple(dict.fromkeys((commander, *names))))
+    records = list({c["oracle_id"]: c for c in checked["cards"]}.values())
+    by_name = {c["name"].casefold(): c for c in records}
+    commander_record = by_name.get(commander.strip().casefold())
+    identity = tuple(commander_record["color_identity"]) if commander_record else ()
+    implementations = reviewed_behaviors(identity)
+    rules_match = any(v["dataset"] == "comprehensive_rules" and v["sha256"] == RULEBOOK_SHA256
+                      for v in repository.versions)
+    metadata = EvidenceCatalog({"schema_version": 1, "provider": "scryfall",
+                    "source_revision": repository.source_revision, "cards": records}).metadata_catalog()
+    definitions, behaviors, status = [], {}, {}
+    for name in dict.fromkeys((commander, *names)):
+        record = by_name.get(name.strip().casefold())
+        if record is None:
+            status[name] = "ambiguous" if name in checked["ambiguous_imports"] else "unknown"
+            continue
+        canonical = record["name"]
+        definition = metadata.resolve(canonical)
+        expected = manifest["cards"].get(canonical)
+        handler = implementations.get(canonical)
+        if handler is None or expected is None:
+            status[name] = "metadata_only"
+        elif not rules_match or expected != evidence_digest(record):
+            status[name] = "review_required"
+        else:
+            status[name] = "supported"
+            definition = replace(definition, coverage=Coverage.SUPPORTED)
+            behaviors[definition.card_id] = handler
+        if not any(c.card_id == definition.card_id for c in definitions):
+            definitions.append(definition)
+    return CuratedCatalog(CardCatalog(tuple(definitions), review_provider=repository.review),
+                          behaviors, status, repository.source_revision)
+
+
+def main():
+    import argparse
+    from collections import Counter
+    from .deck import parse_deck
+    from .engine import Game, UnsupportedCardError
+    from .pilot import DevelopmentPilot
+
+    parser = argparse.ArgumentParser(description="Reviewed solo goldfish card catalog")
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--deck", type=Path, required=True)
+    parser.add_argument("--run", action="store_true", help="Run only if every main card and commander is supported")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--turns", type=int, default=8)
+    parser.add_argument("--combat", action="store_true")
+    args = parser.parse_args()
+    try:
+        repo = KnowledgeRepository(args.database)
+        deck = parse_deck(args.deck.read_text(encoding="utf-8"))
+        curated = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
+        main_names = tuple(dict.fromkeys(deck.commanders + deck.main))
+        audit = {"scope": SCOPE, "source_revision": curated.source_revision,
+                 "deck_digest": deck.digest(), "unique_names": dict(Counter(curated.audit.values())),
+                 "main_and_commander_cards": dict(Counter(curated.audit[n] for n in deck.commanders + deck.main)),
+                 "main_and_commander_unique": dict(Counter(curated.audit[n] for n in main_names)),
+                 "coverage": curated.audit}
+        if args.run:
+            try:
+                game = Game(deck, curated.catalog, curated.behaviors, args.seed, combat=args.combat)
+            except UnsupportedCardError as exc:
+                print(json.dumps({**audit, "status": "preflight_rejected", "review": exc.review}, indent=2))
+                return 2
+            audit["trial"] = game.run(DevelopmentPilot(), args.turns)
+        print(json.dumps(audit, indent=2))
+        return 0
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

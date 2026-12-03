@@ -35,3 +35,7 @@ M1 checkpoint G adds qualified library-to-battlefield land searches with determi
 ## M0.5 — shared knowledge database
 
 The local SQLite reference layer now imports Scryfall Oracle cards, card rulings and the Wizards Comprehensive Rules from JSON/JSONL and text source files. It supports exact identity, numbered rules, glossary, full-text search and versioned evidence packets. Both Python and Godot may consume it independently. See [build commands, schema and actual-data validation](docs/KNOWLEDGE.md). The reference database and source files are not committed. All imported cards remain metadata-only until explicit supported behaviors are implemented.
+
+## M1 checkpoint H — reviewed real cards
+
+The first handwritten handler pass supports 37 named cards in the four-player solo goldfish scope. Each handler is gated by its reviewed Oracle/rulings fingerprint and the pinned Comprehensive Rules hash. Audit the historical deck with `python -m commander_simulator.curated --database data/processed/mtg_knowledge.db --deck examples/anikthea-canonical.txt`. Add `--run --combat` only for supported decks; strict preflight rejects uncovered cards. See [checkpoint H](docs/DEVELOPMENT.md#m1-checkpoint-h--curated-real-card-catalog-first-pass) for coverage, smoke fixture commands and limitations. The historical list has not reached runnable coverage yet.

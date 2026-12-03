@@ -153,3 +153,33 @@ This cross-cutting foundation follows checkpoint G and preserves the existing en
 Validated all three supplied source files; complete full import, no unmatched rulings, SQLite integrity check OK, 92/92 canonical historical deck names resolved. The original historical export is unchanged. 160 automated tests pass (23 added beyond checkpoint G), covering parsing, streaming input, atomic failure, source pinning, aliases, rule lookup, review packet bounds, read-only queries and strict metadata-only coverage. Raw snapshots and generated database stay under ignored data/ or other local directories; CI uses synthetic inputs only.
 
 Next: curated actual card handlers starting with inexpensive ramp and draw engines; use versioned card/rule evidence to turn unresolved interactions into executable regressions. The reviewed interaction ledger, automatic printing alias import, real-deck simulation, pressure and full legality validation remain future work.
+
+## M1 checkpoint H — curated real-card catalog (first pass)
+
+The new curated adapter promotes only explicitly authored handlers whose rules-bearing card metadata and card-specific rulings match their reviewed SHA-256 fingerprints in curated_manifest.json. It also checks the exact Comprehensive Rules source hash reviewed at this checkpoint (2026-11-06). Printing IDs and art are excluded from the fingerprint. A changed text, relevant card field, ruling or rulebook revision requires review; no automatic handler synthesis. The JSON manifest is packaged with the Python module. Unknown/ambiguous names and metadata-only records remain blocked at engine preflight. Catalog definitions use Oracle identity, not printed flavor name. The rulebook snapshot and ruling evidence are still external local inputs, not embedded in the repo.
+
+Scope: four-player goldfish with three inert opponents, solo auto-pass, optional unblocked combat. Two-or-more-opponents lands enter untapped under this fixed assumption unless a search forces tapped entry. The commander-color mana of Arcane Signet and Command Tower is bound to the selected commander's identity; colorless-command decks using these producers are conservatively gated. Basic mana source types, fixed colored costs, qualified land searches and attached mana bonuses use existing tested primitives. No complete legality certification, blocking/evasion calculations, opposing spells, player elimination, or complete gameplay beyond this scope.
+
+Implemented handler groups (37 names, including five basics):
+- Basic lands, Bountiful Promenade, Undergrowth Stadium, Sandsteppe Citadel, Command Tower, Sol Ring, Arcane Signet.
+- Farseek, Nature's Lore, Rampant Growth; Wild Growth, Overgrowth, Fertile Ground, Utopia Sprawl; Dryad of the Ilysian Grove, Sanctum Weaver.
+- Herald of the Pantheon, Jukai Naturalist; Sythis, Mesa Enchantress, Verduran Enchantress, Satyr Enchanter, Enchantress's Presence, Eidolon of Blossoms, Setessan Champion.
+- Doubling Season (tokens AND effect-placed +1/+1/-1/-1 counters), Parallel Lives, Anointed Procession; Archon of Sun's Grace (Pegasus creation and conditional lifelink), Sigil of the Empty Throne, Song of the Worldsoul.
+- Ondu Spiritdancer and Anikthea (optional once-per-turn copying, entry/attack graveyard recursion and modified token characteristics within supported copy subset).
+
+Rules reviewed from the local snapshot and card-specific records: CR 305, 508, 601, 603, 605, 608, 614, 616, 702, 704, 707. Flying and menace do not affect unblocked combat; their blocking restrictions are intentionally not implemented. Lifelink, cast-versus-entry and spell costs are modeled. Legendary and Aura copy attempts still terminate for review before creating an incorrect copy or exiling a target; the evidence now includes both the copy source ability's card and the copied card. This is a bounded implementation of those cards, not full support for all interactions. The greedy pilot accepts optional effects by default, even when a better strategic choice might be to decline. Do not silently suppress an unsupported interaction to inflate completion.
+
+Audit with the full local database:
+
+    python -m commander_simulator.curated --database data/processed/mtg_knowledge.db --deck examples/anikthea-canonical.txt
+
+This resolves 35/92 unique names across main, commander and candidates as supported in scope (34/88 unique main+commander, 46/100 physical cards), leaving 57 metadata-only names including candidates. A strict run of the historical deck is rejected with a combined evidence packet (exit code 2), rather than silently substituting unsupported cards.
+
+A separate land-heavy smoke fixture contains only supported actual cards plus repeated basic lands to reach 99. It is deliberately NOT a proxy for the user's deck.
+
+    python -m commander_simulator.curated --database data/processed/mtg_knowledge.db --deck examples/anikthea-reviewed-smoke.txt --run --combat --seed 0
+    MTG_KNOWLEDGE_DB=data/processed/mtg_knowledge.db python -m unittest discover -s tests -v
+
+Local suite: 171 tests, including 3 optional full-snapshot integration cases; default CI runs 168 and skips the three that require external data. Regression coverage includes source evidence drift, commander color identity, trigger timing, lifelink, counter and token replacements, Ondu's once-per-turn restriction, Anikthea's ETB and attack, strict rejection and combined review. Seed 42's actual smoke fixture requests review on an Ondu/Anikthea legendary copy rather than guessing. In seeds 0–29 with combat enabled, 27 reached turn 8 and three stopped at an unsupported copy; these are coverage diagnostics only, not win rates or representative deck statistics.
+
+Next: actual land entry choices (shocklands, reveal lands, Canopy Vista, scry lands, bounce lands), then common graveyard/upkeep/landfall and counter-backed token payoffs. Implement more general targeting, timing and interaction across subsequent checkpoints. Preserve strict rejection until the historical deck passes coverage; expand pilot choices and genuine deck statistics only when mechanics permit.

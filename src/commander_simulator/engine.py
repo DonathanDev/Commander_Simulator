@@ -677,7 +677,7 @@ class Game:
         if s.outcome:
             return ()
         if not self._copy_supported(instance_id):
-            self.request_review((instance_id,), "Unsupported copy source; verify copiable values and legend rules.")
+            self.request_review((source_id, instance_id), "Unsupported copy source; verify copiable values and legend rules.")
             return ()
         return self._create_batch(card.definition, card.token_spec, count, source_id,
                                   copied_from=instance_id)
