@@ -34,6 +34,10 @@ PEGASUS = TokenSpec("Pegasus", ("Creature",), ("W",), 2, 2, ("Pegasus",))
 ANGEL = TokenSpec("Angel", ("Creature",), ("W",), 4, 4, ("Angel",))
 SPIRIT_CLERIC = TokenSpec("Spirit Cleric", ("Creature",), ("W",),
                          subtypes=("Spirit", "Cleric"), pt_count_subtype="Spirit")
+HUMAN_WARRIOR = TokenSpec("Human Warrior Token", ("Creature",), ("W",), 1, 1, ("Human", "Warrior"))
+ELF_WARRIOR = TokenSpec("Elf Warrior Token", ("Creature",), ("G",), 1, 1, ("Elf", "Warrior"))
+AVACYN = TokenSpec("Avacyn", ("Creature",), ("W",), 8, 8, ("Angel",),
+                  supertypes=("Legendary",), keywords=("flying", "vigilance", "indestructible"))
 
 def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]:
     """Explicit definitions; commander-color mana is bound to this deck."""
@@ -64,6 +68,23 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Temple of Silence": Behavior(mana_options=_options("WB"), enters_tapped=True,
             triggers=(TriggerSpec("self_enter", "scry"),)),
         "Indatha Triome": Behavior(enters_tapped=True, cycling_generic=3),
+        "Battle at the Helvault": Behavior(copyable=True, saga_chapters=(
+            TriggerSpec("saga_chapter", "helvault_exile"),
+            TriggerSpec("saga_chapter", "helvault_exile"),
+            TriggerSpec("saga_chapter", "create_token", token=AVACYN))),
+        "Battle for Bretagard": Behavior(copyable=True, saga_chapters=(
+            TriggerSpec("saga_chapter", "create_token", token=HUMAN_WARRIOR),
+            TriggerSpec("saga_chapter", "create_token", token=ELF_WARRIOR),
+            TriggerSpec("saga_chapter", "copy_distinct_tokens"))),
+        "Binding the Old Gods": Behavior(copyable=True, saga_chapters=(
+            TriggerSpec("saga_chapter", "opponent_nonland_destroy"),
+            TriggerSpec("saga_chapter", "search_land",
+                        land_search=LandSearchSpec(subtypes=("Forest",), enters_tapped=True)),
+            TriggerSpec("saga_chapter", "team_deathtouch"))),
+        "The Eldest Reborn": Behavior(copyable=True, saga_chapters=(
+            TriggerSpec("saga_chapter", "opponent_sacrifice_creature_planeswalker"),
+            TriggerSpec("saga_chapter", "opponent_discard"),
+            TriggerSpec("saga_chapter", "return_creature_planeswalker_battlefield"))),
         "Mirari's Wake": Behavior(land_mana_echo=True, anthems=(AnthemSpec(1, 1),), copyable=True),
         "Nyxborn Behemoth": Behavior(reduce_by_noncreature_enchantment_mv=True, trample=True,
             activation=ActivationSpec("{1}{G}", "self_indestructible", sacrifice_other_enchantment=True),

@@ -63,3 +63,7 @@ Felidar Retreat, Cacophony Unleashed and Destiny Spinner add stack-time modal ch
 ## M1 checkpoint N — dynamic mana and casting costs
 
 Mirari's Wake adds land-output-dependent mana bonuses and an anthem; Nyxborn Behemoth adds effective-type-based mana-value discounts, non-targeted sacrifice costs and temporary indestructibility. Replay schema v11 records locked spell costs and sacrifice choices. See [checkpoint N](docs/DEVELOPMENT.md#m1-checkpoint-n--dynamic-mana-and-casting-costs). Historical coverage is 74/100 physical cards; 26 slots remain gated. General instant-speed responses remain unsupported.
+
+## M1 checkpoint O — Saga chapters
+
+Four reviewed Saga handlers support entry and turn-based lore counters, simultaneous chapter triggers, final chapter sacrifice, fresh lore on reentry and copies, mixed token batches, and legendary keyword-bearing tokens. Replay schema v12 records chapter and lore events. See [checkpoint O](docs/DEVELOPMENT.md#m1-checkpoint-o--saga-chapters). Historical coverage is 77/100 physical cards; 23 remain gated. Opponent-dependent chapters and Helvault linked exile are explicitly constrained to the inert-opponent goldfish scope.

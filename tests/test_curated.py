@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 63)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 66)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -474,6 +474,46 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertEqual(battlefield_characteristics(g)[beast].power,10)
         self.assertIn("indestructible",battlefield_characteristics(g)[beast].keywords)
 
+    def test_actual_saga_chapters_doubling_and_fresh_anikthea_copy(self):
+        from commander_simulator.characteristics import battlefield_characteristics
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Battle at the Helvault", "Battle for Bretagard", "Binding the Old Gods",
+                 "The Eldest Reborn", "Doubling Season", "Nyxborn Behemoth", "Forest")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()))
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main, combat=True)
+        g.state.turn = 5
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        ds, bret, hel, binding, eldest, beast = (ids[n] for n in (
+            "Doubling Season", "Battle for Bretagard", "Battle at the Helvault",
+            "Binding the Old Gods", "The Eldest Reborn", "Nyxborn Behemoth"))
+        g.state.move(ds,Zone.HAND,Zone.BATTLEFIELD)
+        g.state.move(beast,Zone.HAND,Zone.GRAVEYARD)
+        for saga in (bret,hel,binding,eldest):
+            g.move_card(saga,Zone.HAND,Zone.BATTLEFIELD)
+            g.resolve_stack()
+            self.assertEqual(g.state.permanents[saga].named_counters["lore"],2)
+        self.assertEqual(sum(g.state.definition(i).name=="Human Warrior Token" for i in g.state.permanents),2)
+        self.assertEqual(sum(g.state.definition(i).name=="Elf Warrior Token" for i in g.state.permanents),2)
+        self.assertTrue(any(e["kind"]=="trigger_no_legal_target" and e.get("reason")=="inert_opponents" for e in g.events))
+        g.state.turn += 1
+        g.enter_phase(Phase.MAIN1)
+        for saga in (bret,hel,binding,eldest):
+            self.assertIn(saga,g.state.zones[Zone.GRAVEYARD])
+        self.assertIn(beast,g.state.permanents)
+        avacyn, = (i for i in g.state.permanents if g.state.definition(i).name=="Avacyn")
+        self.assertTrue({"flying","vigilance","indestructible"} <= battlefield_characteristics(g)[avacyn].keywords)
+        g.state.mana_pool=mana("W","B","G","G","G")
+        class ChooseSaga(DevelopmentPilot):
+            def choose_graveyard_target(self, game, item, candidates):
+                return hel if hel in candidates else super().choose_graveyard_target(game,item,candidates)
+        g.execute(next(a for a in g.legal_actions() if a.instance_id==g.state.commander_id),pilot=ChooseSaga())
+        copies=[i for i in g.state.permanents if g.state.cards[i].is_token and g.state.definition(i).name=="Battle at the Helvault"]
+        self.assertEqual(len(copies),2)
+        self.assertTrue(all(g.state.permanents[i].named_counters["lore"]==2 for i in copies))
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -487,4 +527,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],11)
+        self.assertEqual(a["schema_version"],12)

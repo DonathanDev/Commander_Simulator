@@ -64,6 +64,8 @@ class Game:
                 raise ValueError(f"Outside commander color identity: {definition.name}")
             types = set(definition.types)
             b = behaviors[definition.card_id]
+            if bool(b.saga_chapters) != ("Saga" in definition.subtypes):
+                raise ValueError(f"Saga requires authored chapter abilities: {definition.name}")
             if (b.land_entry is not None or b.cycling_generic) and not definition.is_land:
                 raise ValueError(f"Land-only entry or cycling behavior: {definition.name}")
             if b.land_aura is not None and (types != {"Enchantment"} or "Aura" not in definition.subtypes
@@ -87,7 +89,7 @@ class Game:
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
                         or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation
                         or b.animation or b.pt_count_subtype or b.uncounterable_types
-                        or b.land_mana_echo or b.trample):
+                        or b.land_mana_echo or b.trample or b.flying or b.menace or b.deathtouch or b.saga_chapters):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -175,6 +177,10 @@ class Game:
     def behavior(self, instance_id: str) -> Behavior:
         return self.behaviors[self.state.definition(instance_id).card_id]
 
+    def _supported_layout(self, instance_id):
+        d = self.state.definition(instance_id)
+        return d.layout == "normal" or (d.layout == "saga" and bool(self.behavior(instance_id).saga_chapters))
+
     def enter_phase(self, phase: Phase):
         if self.stack or self._pending_triggers or self._resolving:
             raise ValueError("Cannot advance phase with a pending stack")
@@ -185,7 +191,9 @@ class Game:
         self.emit("phase")
         if phase in (Phase.UPKEEP, Phase.MAIN1) and not self.state.outcome:
             event = "upkeep" if phase == Phase.UPKEEP else "first_main"
-            self._queue_triggers(RulesEvent(event, tuple(self.state.permanents)))
+            if phase == Phase.MAIN1:
+                self._advance_sagas()
+            self._queue_triggers(RulesEvent(event, tuple(self.state.permanents)), defer=True)
             self.resolve_stack()
 
     def draw(self, *, extra: bool = False, source: str | None = None):
@@ -464,6 +472,57 @@ class Game:
         if not self._resolving and not defer:
             self._priority_boundary()
 
+    def _lore_replacements(self):
+        return tuple((i, self.behavior(i).counter_multiplier) for i in self.state.permanents
+                     if self.behavior(i).counter_multiplier != 1)
+
+    def _queue_saga_chapters(self, i, before, after):
+        for n, ability in enumerate(self.behavior(i).saga_chapters, 1):
+            if before < n <= after:
+                if len(self._pending_triggers) + len(self.stack) >= self.stack_limit:
+                    self._cap("stack_cap", limit=self.stack_limit, stage="saga_discovery")
+                    return
+                item = replace(self._item("trigger", i, i, "saga_chapter", ability, n-1),
+                               chapter_number=n)
+                self._pending_triggers.append(item)
+                self.emit("saga_chapter_triggered", instance_id=i, chapter=n, item_id=item.item_id)
+
+    def _place_lore(self, ids, amount, replacements, reason):
+        """Place a simultaneous lore batch, then discover all crossed chapters."""
+        s = self.state
+        changes = []
+        for i in ids:
+            if not self.behavior(i).saga_chapters:
+                continue
+            count = amount
+            for source, factor in replacements:
+                previous = count
+                count *= factor
+                self.emit("replacement", event="add_named_counters", source_id=source,
+                          counter_name="lore", before=previous, after=count)
+                if count > 1_000_000_000:
+                    self._cap("counter_cap", limit=1_000_000_000)
+                    return
+            before = s.permanents[i].named_counters.get("lore", 0)
+            if before + count > 1_000_000_000:
+                self._cap("counter_cap", limit=1_000_000_000)
+                return
+            changes.append((i, before, before+count))
+        for i, before, after in changes:
+            s.permanents[i].named_counters["lore"] = after
+            self.emit("lore_counter", instance_id=i, before=before, after=after, reason=reason)
+        for i, before, after in changes:
+            self._queue_saga_chapters(i, before, after)
+            if s.outcome:
+                return
+
+    def _advance_sagas(self):
+        # Turn-based action, not a spell or ability effect: no counter multipliers.
+        self._place_lore(tuple(self.state.permanents), 1, (), "first_main")
+
+    def _entry_lore(self, ids, replacements):
+        self._place_lore(ids, 1, replacements, "entry")
+
     def _priority_boundary(self):
         """Perform supported state checks before collecting waiting triggers."""
         if self.state.outcome:
@@ -487,8 +546,17 @@ class Game:
         if Counter(chosen) != Counter(by_id.keys()):
             raise ValueError("Invalid trigger ordering")
         self.emit("trigger_order", item_ids=list(chosen), order="bottom_to_top")
+        skipped_chapter = False
         for key in chosen:
             item = by_id[key]
+            if item.effect.effect == "opponent_nonland_destroy":
+                self.emit("trigger_no_legal_target", item_id=item.item_id,
+                          reason="inert_opponents", chapter=item.chapter_number)
+                skipped_chapter |= item.chapter_number is not None
+                continue
+            if item.effect.effect == "helvault_exile":
+                self.emit("helvault_targets", item_id=item.item_id, source_id=item.source_id,
+                          selected_ids=[], reason="zero_target_goldfish_policy")
             if item.effect.modes:
                 chooser = getattr(self._pilot, "choose_trigger_mode", None)
                 mode = chooser(self, item, item.effect.modes) if chooser else 0
@@ -507,6 +575,7 @@ class Game:
                         if candidates:
                             raise ValueError("Mandatory graveyard target required")
                         self.emit("trigger_no_legal_target", item_id=item.item_id)
+                        skipped_chapter |= item.chapter_number is not None
                         continue
                 elif selected not in candidates:
                     raise ValueError("Invalid graveyard target")
@@ -517,7 +586,12 @@ class Game:
             self.stack.append(item)
             self.emit("trigger", item_id=item.item_id, source_id=item.source_id,
                       event=item.event, subject_id=item.subject_id,
-                      effect=item.effect.effect, target_id=item.target_id)
+                      effect=item.effect.effect, target_id=item.target_id,
+                      chapter=item.chapter_number)
+        # A mandatory final chapter with no legal target may have just
+        # left the stack. Repeat SBA/trigger collection before priority.
+        if skipped_chapter:
+            self._priority_boundary()
 
     def _move_to_graveyard_batch(self, victims: tuple[str, ...], reasons: dict[str, str]):
         """Capture dies listeners before any of the simultaneous departures."""
@@ -560,6 +634,14 @@ class Game:
                     reasons[i] = "zero_toughness"
                 elif p.damage >= c.toughness and "indestructible" not in c.keywords:
                     reasons[i] = "lethal_damage"
+            active_chapters = {(item.source_id, item.source_version)
+                               for item in (*self.stack, *self._pending_triggers)
+                               if item.chapter_number is not None}
+            for i, p in s.permanents.items():
+                chapters = self.behavior(i).saga_chapters
+                if (chapters and p.named_counters.get("lore", 0) >= len(chapters)
+                        and (i, s.zone_versions[i]) not in active_chapters):
+                    reasons.setdefault(i, "saga_complete")
             all_types = self._all_basic_types_active()
             for i, p in s.permanents.items():
                 aura = self.behavior(i).land_aura
@@ -677,6 +759,11 @@ class Game:
         if (instance_id not in s.permanents or not isinstance(name, str) or not name.strip()
                 or name in ("+1/+1", "-1/-1") or type(amount) is not int or amount < 1):
             raise ValueError("Invalid named counter placement")
+        if name == "lore" and self.behavior(instance_id).saga_chapters:
+            self._place_lore((instance_id,), amount, self._lore_replacements(), "effect")
+            if not self._resolving:
+                self._priority_boundary()
+            return
         for i in s.permanents:
             factor = self.behavior(i).counter_multiplier
             if factor != 1:
@@ -880,12 +967,14 @@ class Game:
             self.emit("aura_entry_failed", instance_id=instance, source_zone=source.value)
             return
         target, version, color = attachment or (None, None, None)
+        lore_replacements = self._lore_replacements()
         s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped,
                attached_to=target, attached_to_version=version, chosen_color=color)
         if attachment is not None:
             self._record_attachment(instance, attachment)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
                   tapped=tapped, is_token=False)
+        self._entry_lore((instance,), lore_replacements)
         self._queue_triggers(RulesEvent("enter", (instance,)))
 
     def _token_definition(self, spec: TokenSpec):
@@ -894,7 +983,7 @@ class Game:
         # a token color field; the original spec retains actual colors.
         return CardDefinition("token-" + digest, spec.name, None, spec.types, (), (),
                               "authored-token-v1", Coverage.SUPPORTED,
-                              colors=spec.colors, subtypes=spec.subtypes,
+                              colors=spec.colors, subtypes=spec.subtypes, supertypes=spec.supertypes,
                               power="*" if spec.pt_count_subtype else str(spec.power) if spec.power is not None else None,
                               toughness="*" if spec.pt_count_subtype else str(spec.toughness) if spec.toughness is not None else None)
 
@@ -930,7 +1019,7 @@ class Game:
             self._cap("token_cap", limit=self.token_limit, requested=count)
             return ()
         if spec is not None:
-            self.behaviors.setdefault(definition.card_id, Behavior(pt_count_subtype=spec.pt_count_subtype))
+            self.behaviors.setdefault(definition.card_id, Behavior(pt_count_subtype=spec.pt_count_subtype, **{k: True for k in spec.keywords}))
         instances = tuple(CardInstance(f"token-{self._next_token + n:06}", definition,
                                        is_token=True, token_spec=spec)
                           for n in range(count))
@@ -939,6 +1028,7 @@ class Game:
         self._next_token += count
         ids = tuple(c.instance_id for c in instances)
         tapped = self.behaviors[definition.card_id].enters_tapped
+        lore_replacements = self._lore_replacements()
         s.add_tokens(instances, tapped=tapped, attachments=attachments)
         self.emit("create_tokens", source_id=source_id, requested=requested,
                   count=count, instance_ids=list(ids), copied_from=copied_from)
@@ -946,6 +1036,7 @@ class Game:
             if attachments is not None:
                 self._record_attachment(i, attachments[index])
             self.emit("enter", instance_id=i, name=definition.name, tapped=tapped, is_token=True)
+        self._entry_lore(ids, lore_replacements)
         self._queue_triggers(RulesEvent("enter", ids))
         return ids
 
@@ -973,6 +1064,72 @@ class Game:
         return self._create_batch(card.definition, card.token_spec, count, source_id,
                                   copied_from=instance_id)
 
+    def create_distinct_copies(self, ids, source_id):
+        """Create a heterogeneous token batch with one pre-entry snapshot."""
+        s = self.state
+        if s.outcome or not ids:
+            return ()
+        effective = battlefield_types(self)
+        if (source_id not in s.cards or any(i not in s.permanents or not s.cards[i].is_token
+                or not {"Creature", "Artifact"} & set(effective[i]) for i in ids)
+                or len({s.definition(i).name for i in ids}) != len(ids)):
+            raise ValueError("Invalid distinct-name token copy selection")
+        for i in ids:
+            if not self._copy_supported(i):
+                self.request_review((source_id, i), "Unsupported distinct token copy")
+                return ()
+        replacements = tuple((i, self.behavior(i).token_multiplier) for i in s.permanents
+                             if self.behavior(i).token_multiplier != 1)
+        lore_replacements = self._lore_replacements()
+        groups = []
+        total = 0
+        for i in ids:
+            card = s.cards[i]
+            aura = self.behavior(i).land_aura
+            if aura is not None and not any(self._aura_target_legal(aura, j) for j in s.permanents):
+                self.emit("aura_token_not_created", source_id=source_id, copied_from=i, requested=1)
+                continue
+            count = 1
+            for replacement_source, factor in replacements:
+                before = count
+                count *= factor
+                self.emit("replacement", event="create_token", source_id=replacement_source,
+                          before=before, after=count)
+                if total + count + self._next_token > self.token_limit:
+                    self._cap("token_cap", limit=self.token_limit, requested=total+count)
+                    return ()
+            if total + count + self._next_token > self.token_limit:
+                self._cap("token_cap", limit=self.token_limit, requested=total+count)
+                return ()
+            groups.append((i, card, aura, count))
+            total += count
+        instances, attachments, tapped, event_groups = [], [], [], []
+        for original, card, aura, count in groups:
+            start = self._next_token + len(instances)
+            batch = [CardInstance(f"token-{start+n:06}", card.definition, True, card.token_spec)
+                     for n in range(count)]
+            instances.extend(batch)
+            attachments.extend(self._noncast_aura_attachment(original, aura) if aura else None
+                               for _ in range(count))
+            tapped.extend([self.behavior(original).enters_tapped] * count)
+            event_groups.append((original, [c.instance_id for c in batch]))
+        if not instances:
+            return ()
+        ids_created = tuple(c.instance_id for c in instances)
+        self._next_token += len(instances)
+        s.add_tokens(tuple(instances), tapped=tuple(tapped), attachments=tuple(attachments))
+        for original, batch_ids in event_groups:
+            self.emit("create_tokens", source_id=source_id, requested=1,
+                      count=len(batch_ids), instance_ids=batch_ids, copied_from=original)
+        for i, attachment, is_tapped in zip(ids_created, attachments, tapped):
+            if attachment is not None:
+                self._record_attachment(i, attachment)
+            self.emit("enter", instance_id=i, name=s.definition(i).name,
+                      tapped=is_tapped, is_token=True)
+        self._entry_lore(ids_created, lore_replacements)
+        self._queue_triggers(RulesEvent("enter", ids_created))
+        return ids_created
+
     def _copy_supported(self, instance_id: str) -> bool:
         card = self.state.cards[instance_id]
         d = card.definition
@@ -980,7 +1137,7 @@ class Game:
         # its copied definition. Explicitly authored legendary copies use
         # the same simultaneous entrance and legend-rule SBA as other copies.
         return (not d.is_land and ("Aura" not in d.subtypes or self.behavior(instance_id).land_aura is not None)
-                and d.layout == "normal" and (card.is_token or self.behavior(instance_id).copyable))
+                and self._supported_layout(instance_id) and (card.is_token or self.behavior(instance_id).copyable))
 
     def _graveyard_candidates(self, effect: str) -> tuple[str, ...]:
         s = self.state
@@ -989,6 +1146,8 @@ class Game:
                          effect == "return_graveyard_hand" or
                          (effect == "return_creature_enchantment_hand" and
                           bool({"Creature", "Enchantment"} & set(s.definition(i).types))) or
+                         (effect == "return_creature_planeswalker_battlefield" and
+                          bool({"Creature", "Planeswalker"} & set(s.definition(i).types))) or
                          (effect in ("return_enchantment_top", "return_enchantment_battlefield") and "Enchantment" in s.definition(i).types) or
                          (effect == "exile_enchantment_copy" and "Enchantment" in s.definition(i).types and
                           "Aura" not in s.definition(i).subtypes)))
@@ -1007,7 +1166,7 @@ class Game:
             return
         if destination == Zone.BATTLEFIELD:
             d = s.definition(instance_id)
-            if (d.layout != "normal" or ("Aura" in d.subtypes and self.behavior(instance_id).land_aura is None)
+            if (not self._supported_layout(instance_id) or ("Aura" in d.subtypes and self.behavior(instance_id).land_aura is None)
                     or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}):
                 self.request_review((instance_id,), "Unsupported battlefield entry")
                 return
@@ -1119,7 +1278,7 @@ class Game:
             raise ValueError("Mass return requires distinct permanent names")
         for i in selected:
             d = s.definition(i)
-            if (d.layout != "normal" or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}
+            if (not self._supported_layout(i) or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}
                     or ("Aura" in d.subtypes and self.behavior(i).land_aura is None)):
                 self.request_review((source, i), "Unsupported simultaneous battlefield entry")
                 return
@@ -1133,6 +1292,7 @@ class Game:
             entries.append((i, self._entry_tapped(i), attachment))
         self.emit("mass_return", source_id=source, selected_ids=list(selected),
                   returned_ids=[i for i, _, _ in entries])
+        lore_replacements = self._lore_replacements()
         for i, tapped, attachment in entries:
             target, version, color = attachment or (None, None, None)
             s.move(i, Zone.GRAVEYARD, Zone.BATTLEFIELD, tapped=tapped,
@@ -1141,7 +1301,9 @@ class Game:
                 self._record_attachment(i, attachment)
             self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=tapped, is_token=False)
         if entries:
-            self._queue_triggers(RulesEvent("enter", tuple(i for i, _, _ in entries)), defer=True)
+            ids = tuple(i for i, _, _ in entries)
+            self._entry_lore(ids, lore_replacements)
+            self._queue_triggers(RulesEvent("enter", ids), defer=True)
 
     def _pay_mana(self, payment: Payment, source: str):
         s = self.state
@@ -1170,7 +1332,7 @@ class Game:
         if (i not in self._graveyard_candidates(effect) or s.zone_versions[i] != item.target_version):
             self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
             return
-        if effect == "return_enchantment_battlefield":
+        if effect in ("return_enchantment_battlefield", "return_creature_planeswalker_battlefield"):
             self.move_card(i, Zone.GRAVEYARD, Zone.BATTLEFIELD)
             if not s.outcome and i in s.permanents:
                 self.emit("return_graveyard_battlefield", source_id=item.source_id, target_id=i)
@@ -1269,7 +1431,7 @@ class Game:
                 self.emit("discard", source_id=source, instance_id=i)
                 if s.outcome:
                     break
-        elif effect.effect in ("return_graveyard_hand", "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield"):
+        elif effect.effect in ("return_graveyard_hand", "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield", "return_creature_planeswalker_battlefield"):
             self._return_graveyard(effect.effect, item)
         elif effect.effect == "exile_enchantment_copy":
             self._exile_enchantment_copy(item)
@@ -1308,6 +1470,10 @@ class Game:
                 self.request_review((source, i), "Copy of departed object requires last-known information")
             else:
                 self.create_copies(i, 1, source)
+        else:
+            from .saga_effects import resolve_saga_effect
+            if not resolve_saga_effect(self, effect, source, item):
+                raise ValueError(f"Unhandled authored effect: {effect.effect}")
 
     def _resolve_trigger(self, item: StackItem):
         ability = item.effect
@@ -1330,6 +1496,9 @@ class Game:
             self._once_used.add(self._once_key(item))
         if ability.modes and item.mode_index is None:
             raise ValueError("Modal trigger has no chosen mode")
+        if item.chapter_number is not None:
+            self.emit("saga_chapter_resolved", instance_id=item.source_id,
+                      chapter=item.chapter_number, item_id=item.item_id)
         for effect in ability.effects(item.mode_index):
             if s.outcome:
                 break
@@ -1372,9 +1541,11 @@ class Game:
         else:
             # Record the spell resolution before its newly discovered ETB
             # triggers are placed on the stack.
+            lore_replacements = self._lore_replacements()
             s.move(i, Zone.RESOLVING, Zone.BATTLEFIELD, tapped=b.enters_tapped)
             self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=b.enters_tapped, is_token=False)
             self.emit("resolve", instance_id=i, destination="battlefield")
+            self._entry_lore((i,), lore_replacements)
             self._queue_triggers(RulesEvent("enter", (i,), cast_entry=True))
 
     def resolve_stack(self):
@@ -1423,7 +1594,7 @@ class Game:
         s = self.state
         i = action.instance_id
         d = s.definition(i)
-        if d.layout != "normal" or ("Aura" in d.subtypes and self.behavior(i).land_aura is None):
+        if not self._supported_layout(i) or ("Aura" in d.subtypes and self.behavior(i).land_aura is None):
             self.request_review((i,), "Unsupported card layout or Aura targeting")
             return
         self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason)
@@ -1585,7 +1756,7 @@ class Game:
         stats = battlefield_characteristics(self)
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
-        return {"schema_version": 11, "checkpoint": "M1-dynamic-mana-costs",
+        return {"schema_version": 12, "checkpoint": "M1-sagas",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

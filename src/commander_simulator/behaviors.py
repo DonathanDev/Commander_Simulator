@@ -1,7 +1,7 @@
 """Explicit, bounded behavior primitives for curated goldfish fixtures."""
 from dataclasses import dataclass
 from .mana import ManaSource, ManaCost, Vector, SYMBOLS
-from .characteristics import AnthemSpec, AnimationSpec
+from .characteristics import AnthemSpec, AnimationSpec, KEYWORDS
 
 @dataclass(frozen=True)
 class TokenSpec:
@@ -12,10 +12,17 @@ class TokenSpec:
     toughness: int | None = None
     subtypes: tuple[str, ...] = ()
     pt_count_subtype: str | None = None
+    supertypes: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not self.name.strip() or not self.types or not set(self.types) <= {"Creature", "Artifact", "Enchantment"}:
             raise ValueError("Unsupported token characteristics")
+        if (not isinstance(self.supertypes, tuple) or not set(self.supertypes) <= {"Legendary"}
+                or not isinstance(self.keywords, tuple) or not set(self.keywords) <= set(KEYWORDS)
+                or len(set(self.keywords)) != len(self.keywords)
+                or (self.keywords and "Creature" not in self.types)):
+            raise ValueError("Invalid token supertype or keyword")
         if any(c not in SYMBOLS[:5] for c in self.colors):
             raise ValueError("Invalid token colors")
         if self.pt_count_subtype is not None:
@@ -83,7 +90,7 @@ class LandAuraSpec:
             ManaSource("validate-aura", self.bonus_options)
 
 TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand",
-                              "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield"})
+                              "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield", "return_creature_planeswalker_battlefield"})
 
 @dataclass(frozen=True)
 class ActivationSpec:
@@ -129,7 +136,9 @@ class EffectSpec:
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
-                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures"):
+                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
+                               "opponent_nonland_destroy", "opponent_sacrifice_creature_planeswalker", "opponent_discard",
+                               "return_creature_planeswalker_battlefield", "helvault_exile"):
             raise ValueError("Unsupported effect")
         if (self.effect == "add_named_counters") != (self.counter_name is not None):
             raise ValueError("Named counter effect requires a counter name")
@@ -172,8 +181,10 @@ class TriggerSpec:
             raise ValueError("Trigger flags must be boolean")
         if self.event in ("self_enter", "self_attack", "self_dies", "self_upkeep", "self_first_main") and self.other_only:
             raise ValueError("Self-entry trigger cannot exclude itself")
-        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies", "self_upkeep", "self_first_main", "graveyard_from_battlefield"):
+        if self.event not in ("cast", "enter", "self_enter", "attack", "self_attack", "dies", "self_dies", "self_upkeep", "self_first_main", "graveyard_from_battlefield", "saga_chapter"):
             raise ValueError("Unsupported trigger event")
+        if self.event == "saga_chapter" and (self.subject_type is not None or self.other_only or self.nontoken_only or self.once_each_turn):
+            raise ValueError("Saga chapter has no separate subject filter")
         if self.event in ("self_upkeep", "self_first_main") and (self.subject_type is not None or self.nontoken_only):
             raise ValueError("Phase triggers do not filter a separate event subject")
         if self.effect == "choose_mode":
@@ -235,8 +246,16 @@ class Behavior:
     land_mana_echo: bool = False
     reduce_by_noncreature_enchantment_mv: bool = False
     trample: bool = False
+    flying: bool = False
+    menace: bool = False
+    deathtouch: bool = False
+    saga_chapters: tuple[TriggerSpec, ...] = ()
 
     def __post_init__(self):
+        if (not isinstance(self.saga_chapters, tuple) or len(self.saga_chapters) > 10
+                or any(not isinstance(t, TriggerSpec) or t.event != "saga_chapter" for t in self.saga_chapters)
+                or any(isinstance(t, TriggerSpec) and t.event == "saga_chapter" for t in self.triggers)):
+            raise ValueError("Saga chapters must be a separate ordered tuple")
         if (not isinstance(self.uncounterable_types, tuple)
                 or not set(self.uncounterable_types) <= {"Creature", "Enchantment"}):
             raise ValueError("Unsupported counter protection")
@@ -258,7 +277,7 @@ class Behavior:
         if self.land_aura is not None and not isinstance(self.land_aura, LandAuraSpec):
             raise ValueError("Invalid land Aura specification")
         if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
-                                              self.indestructible, self.trample, self.land_mana_echo,
+                                              self.indestructible, self.trample, self.flying, self.menace, self.deathtouch, self.land_mana_echo,
                                               self.reduce_by_noncreature_enchantment_mv)):
             raise ValueError("Invalid keyword flag")
         if not isinstance(self.anthems, tuple) or any(not isinstance(a, AnthemSpec) for a in self.anthems):

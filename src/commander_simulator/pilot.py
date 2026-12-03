@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v8"
+    name = "development-v9"
 
     def choose(self, game, actions):
         if not actions:
@@ -69,7 +69,7 @@ class DevelopmentPilot:
                     or any(e.effect == "search_land" for e in b.resolve_effects)
                     or any(e.effect == "search_land" for t in b.triggered_abilities() for e in t.effects())):
                 return 70
-            if b.draw_on_resolve or b.resolve_effects or b.draw_on_self_enter or b.triggers or b.token_multiplier != 1:
+            if b.draw_on_resolve or b.resolve_effects or b.draw_on_self_enter or b.triggers or b.saga_chapters or b.token_multiplier != 1:
                 return 60
             return 30 + min(d.fixed_cost().total, 20)
         advanced = any(a.kind == "land" and (game.behavior(a.instance_id).land_entry is not None
@@ -115,7 +115,9 @@ class DevelopmentPilot:
         # Stable default, with token creation resolving before populate when
         # both are waiting; other effects retain deterministic relative order.
         priority = {"populate": 0, "gain_life": 1, "draw": 2, "create_token": 3}
-        return tuple(i.item_id for i in sorted(pending, key=lambda i: priority.get(i.effect.effect, 2)))
+        return tuple(i.item_id for i in sorted(pending, key=lambda i: (
+            2 if i.chapter_number is not None else priority.get(i.effect.effect, 2),
+            -(i.chapter_number or 0))))
 
     def choose_trigger_mode(self, game, item, modes):
         from .characteristics import battlefield_characteristics

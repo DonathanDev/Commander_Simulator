@@ -23,3 +23,4 @@ class StackItem:
     target_version: int | None = None
     chosen_color: str | None = None
     mode_index: int | None = None
+    chapter_number: int | None = None
