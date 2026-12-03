@@ -82,5 +82,19 @@ class PaidEngineTests(unittest.TestCase):
         self.assertEqual(g.state.mana_pool,mana())
         self.assertEqual(g.state.mana_spent,0)
 
+    def test_malformed_payment_is_atomic(self):
+        g = self.game()
+        seed = self.put(g, "Forest")
+        for spent, remaining in (((1,), mana()), ((0, 0, 0, 0, True, 0), mana()),
+                                  (mana("G"), (0, 0, 0, 0, 0, False))):
+            p = Payment((Activation(seed, mana("G")),), spent, remaining)
+            before = len(g.events)
+            with self.assertRaises(ValueError):
+                g._pay_mana(p, self.find(g, "Spell"))
+            self.assertFalse(g.state.permanents[seed].tapped)
+            self.assertEqual(g.state.mana_pool, mana())
+            self.assertEqual(g.state.mana_spent, 0)
+            self.assertEqual(len(g.events), before)
+
 if __name__=="__main__":
     unittest.main()
