@@ -1592,7 +1592,9 @@ class Game:
                 options = ability.options
             else:
                 raise ValueError("Unsupported mana activation cost")
-            if activation.output not in options:
+            if (len(activation.output) != 6
+                    or any(type(n) is not int or n < 0 for n in activation.output)
+                    or activation.output not in options):
                 raise ValueError("Illegal mana ability output")
             used.add(i)
             pool = tuple(v - n + o for v,n,o in zip(pool,input_mana,activation.output))
