@@ -12,7 +12,7 @@ The original commander-sim executable analyzes opening hands. It imports a deck,
 - [Standing development workflow](docs/DEVELOPMENT_WORKFLOW.md)
 - [Start a fresh development session](docs/NEW_SESSION.md)
 
-**Current stable gameplay:** checkpoint R (89/100 canonical physical cards historically validated). Checkpoint S is unfinished on `m1-paid-mana-foundation`; its default CI passed but actual-data validation remains outstanding. See the handoff before resuming.
+**Current stable gameplay:** checkpoint R (89/100 canonical physical cards historically validated). Checkpoint S is open as [draft PR #5](https://github.com/DonathanDev/Commander_Simulator/pull/5) on `m1-paid-mana-foundation`. Both Python CI jobs passed 392 tests, 15 actual-data tests skipped. Original pinned data must be recovered and validated before merging. See the handoff before resuming.
 
 Python 3.12 or newer. Run from the repository root:
 
@@ -84,3 +84,7 @@ Five additional reviewed handlers implement Greater Auramancy, Sterling Grove, P
 ## M1 checkpoint R — reanimation, library access and defensive mechanics
 
 Six additional reviewed handlers cover Whip of Erebos, Courser of Kruphix, Doomwake Giant, Authority of the Consuls, Ghostly Prison and Sphere of Safety. Replay schema v15 records object-specific exile replacement and next-end-step triggers, revealed library information and static defensive queries. See [checkpoint R](docs/DEVELOPMENT.md#m1-checkpoint-r--reanimation-library-access-and-defensive-mechanics). Historical coverage is 89/100 physical cards; 11 remain gated. The four-player solo scope still represents opponents as inert: defensive queries do not simulate opposing creatures, attacks, or damage.
+
+## M1 checkpoint S — paid mana and Composer (unmerged)
+
+The branch adds sequential {1}-cost mana activations, a bounded paid-mana search, atomic payment validation, Composer's optional tapped hand placement and replay v16/development pilot v13. Synthetic regressions passed on Python 3.12 and 3.13. Real-card evidence digests, full-source tests and actual-deck smoke remain unverified because the original files could not be materialized in this session. See [checkpoint S](docs/DEVELOPMENT.md#m1-checkpoint-s--paid-mana-and-composer-draft-pr-actual-data-gate-pending). Do not interpret the proposed 91/100 coverage as validated.
