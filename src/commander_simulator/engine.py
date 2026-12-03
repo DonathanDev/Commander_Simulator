@@ -4,10 +4,10 @@ from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
 import random
-from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec
+from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec, ActivationSpec
 from .events import RulesEvent, StackItem, LinkedExile
 from .characteristics import (battlefield_characteristics, battlefield_types, battlefield_supertypes,
-                              battlefield_subtypes, TemporaryAnimation)
+                              battlefield_subtypes, TemporaryAnimation, battlefield_keywords)
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
@@ -73,6 +73,8 @@ class Game:
                 raise ValueError(f"Unsupported land Aura behavior: {definition.name}")
             if not definition.is_land and not types & {"Sorcery", "Instant"} and (b.draw_on_resolve or b.resolve_effects):
                 raise ValueError(f"Unsupported permanent resolution draw: {definition.name}")
+            if b.equip_cost is not None and ("Artifact" not in types or "Equipment" not in definition.subtypes):
+                raise ValueError(f"Equipment behavior requires Equipment artifact: {definition.name}")
             if definition.is_land:
                 if types != {"Land"} or not (b.mana_options or b.mana_count_type or set(definition.subtypes) & set(BASIC_LAND_TYPES)) or b.draw_on_resolve or b.resolve_effects:
                     raise ValueError(f"Unsupported land behavior: {definition.name}")
@@ -89,7 +91,9 @@ class Game:
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
                         or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation
                         or b.animation or b.pt_count_subtype or b.uncounterable_types
-                        or b.land_mana_echo or b.trample or b.flying or b.menace or b.deathtouch or b.saga_chapters):
+                        or b.land_mana_echo or b.trample or b.flying or b.menace or b.deathtouch or b.saga_chapters
+                        or b.shroud or b.hexproof or b.shroud_other_enchantments or b.shroud_enchanted_creatures
+                        or b.hexproof_other_permanents or b.equip_cost is not None):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -231,12 +235,26 @@ class Game:
             return types | frozenset(BASIC_LAND_TYPES)
         return types
 
+    def can_target(self, instance_id, *, by_opponent=False, keywords=None):
+        """Check authored battlefield targeting restrictions for a controller."""
+        if instance_id not in self.state.permanents:
+            return False
+        flags = (battlefield_keywords(self) if keywords is None else keywords)[instance_id]
+        return "shroud" not in flags and not (by_opponent and "hexproof" in flags)
+
+    def activation_spec(self, instance_id):
+        b = self.behavior(instance_id)
+        return b.activation or (ActivationSpec(b.equip_cost, "equip") if b.equip_cost is not None else None)
+
     def _aura_target_legal(self, spec: LandAuraSpec, target: str | None,
-                           version: int | None = None, *, all_types: bool | None = None) -> bool:
+                           version: int | None = None, *, all_types: bool | None = None,
+                           targeted=False, keywords=None) -> bool:
         s = self.state
         if target not in s.permanents or not s.definition(target).is_land:
             return False
         if version is not None and s.zone_versions[target] != version:
+            return False
+        if targeted and not self.can_target(target, keywords=keywords):
             return False
         if spec.land_subtype is None or spec.land_subtype in s.definition(target).subtypes:
             return True
@@ -360,6 +378,8 @@ class Game:
         payments = {}
         land_limit = self.land_play_limit()
         all_types = self._all_basic_types_active()
+        effective = battlefield_characteristics(self)
+        keywords = battlefield_keywords(self, stats=effective)
         for i in s.zones[Zone.HAND] + s.zones[Zone.COMMAND]:
             d = s.definition(i)
             behavior = self.behavior(i)
@@ -386,23 +406,26 @@ class Game:
                     actions.append(Action("cast", i, payment))
                 else:
                     for target in s.zones[Zone.BATTLEFIELD]:
-                        if self._aura_target_legal(aura, target, all_types=all_types):
+                        if self._aura_target_legal(aura, target, all_types=all_types, targeted=True, keywords=keywords):
                             colors = tuple(SYMBOLS[:5]) if aura.choose_color else (None,)
                             actions.extend(Action("cast", i, payment, target, color) for color in colors)
-        effective = battlefield_characteristics(self)
         for i in s.zones[Zone.BATTLEFIELD]:
-            spec = self.behavior(i).activation
+            spec = self.activation_spec(i)
             if spec is None:
                 continue
             if spec.tap_source and (s.permanents[i].tapped or
                 (i in effective and s.permanents[i].entered_turn == s.turn
                  and "haste" not in effective[i].keywords)):
                 continue
-            if spec.sacrifice_other_enchantment:
+            if spec.effect == "equip":
+                candidates = tuple(j for j in effective if j != i and self.can_target(j, keywords=keywords)) if i not in effective else ()
+            elif spec.sacrifice_source:
+                candidates = (None,)
+            elif spec.sacrifice_other_enchantment:
                 candidates = tuple(j for j, types in battlefield_types(self).items()
                                    if j != i and "Enchantment" in types)
             else:
-                candidates = (tuple(j for j in s.permanents if s.definition(j).is_land)
+                candidates = (tuple(j for j in s.permanents if s.definition(j).is_land and self.can_target(j, keywords=keywords))
                               if spec.effect == "animate_land" else self._graveyard_candidates(spec.effect))
             if not candidates:
                 continue
@@ -668,6 +691,10 @@ class Game:
                                                    all_types=all_types)
                         or (aura.choose_color and p.chosen_color is None)):
                     reasons[i] = "illegal_attachment"
+            detached = tuple(i for i, p in s.permanents.items()
+                             if self.behavior(i).equip_cost is not None and p.attached_to is not None
+                             and (i in stats or p.attached_to not in stats or p.attached_to == i
+                                  or s.zone_versions.get(p.attached_to) != p.attached_to_version))
             legendary = {}
             supertypes = battlefield_supertypes(self)
             for i in s.zones[Zone.BATTLEFIELD]:
@@ -708,6 +735,11 @@ class Game:
                 self._move_to_graveyard_batch(tuple(reasons), reasons, defer_linked_returns=True)
                 if s.outcome:
                     return
+            for i in detached:
+                if i in s.permanents:
+                    p = s.permanents[i]
+                    self.emit("equipment_detached", instance_id=i, target_id=p.attached_to)
+                    p.attached_to = p.attached_to_version = None
             for i, n in cancel:
                 if i in s.permanents:
                     p = s.permanents[i]
@@ -723,7 +755,7 @@ class Game:
             # Complete the entire simultaneous SBA wave (including commander
             # choices) before duration effects return any cards.
             returned = self._release_linked_exiles()
-            if not (reasons or cancel or prior_commander or ceased or returned):
+            if not (reasons or cancel or prior_commander or ceased or returned or detached):
                 break
         if not s.outcome:
             echoes = tuple(i for i in s.permanents if self.behavior(i).land_mana_echo)
@@ -816,11 +848,43 @@ class Game:
         s = self.state
         i = item.target_id
         if (i not in s.permanents or not s.definition(i).is_land
-                or s.zone_versions[i] != item.target_version):
+                or s.zone_versions[i] != item.target_version or not self.can_target(i)):
             self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
             return
         count = sum("Enchantment" in t for t in battlefield_types(self).values())
         self._animate(i, count, ("Elemental",), ("trample", "haste"))
+
+    def _equip(self, item):
+        s = self.state
+        i, target = item.source_id, item.target_id
+        stats = battlefield_characteristics(self)
+        if (i not in s.permanents or s.zone_versions[i] != item.source_version
+                or self.behavior(i).equip_cost is None or i in stats
+                or target not in stats or target == i
+                or s.zone_versions[target] != item.target_version or not self.can_target(target)):
+            self.emit("ability_fizzled", item_id=item.item_id, target_id=target)
+            return
+        p = s.permanents[i]
+        p.attached_to, p.attached_to_version = target, item.target_version
+        self.emit("equip", instance_id=i, target_id=target, target_version=item.target_version)
+
+    def _tutor_enchantment_top(self, source):
+        s = self.state
+        library = s.zones[Zone.LIBRARY]
+        candidates = tuple(sorted((i for i in library if "Enchantment" in s.definition(i).types),
+                                  key=lambda i: (s.definition(i).name, i)))
+        choose = getattr(self._pilot, "choose_tutor_enchantment", None)
+        selected = choose(self, source, candidates) if choose and candidates else (candidates[0] if candidates else None)
+        if selected is not None and selected not in candidates:
+            raise ValueError("Invalid enchantment tutor choice")
+        if selected is not None:
+            library.remove(selected)
+            self.emit("reveal", source_id=source, instance_id=selected)
+        self._shuffle_rng.shuffle(library)
+        self.emit("shuffle", source_id=source, library_order=list(library))
+        if selected is not None:
+            library.insert(0, selected)
+        self.emit("tutor_enchantment_top", source_id=source, selected_id=selected)
 
     def spell_is_uncounterable(self, instance_id: str) -> bool:
         """Current static protection, not a general counterspell implementation."""
@@ -1211,8 +1275,10 @@ class Game:
     def _linked_exile_candidates(self):
         """Only controlled nonland non-Saga permanents in the solo scope."""
         types = battlefield_types(self)
+        keywords = battlefield_keywords(self)
         return tuple(i for i, t in types.items()
-                     if "Land" not in t and "Saga" not in self.state.definition(i).subtypes)
+                     if "Land" not in t and "Saga" not in self.state.definition(i).subtypes
+                     and self.can_target(i, keywords=keywords))
 
     def _linked_exile(self, item: StackItem):
         s = self.state
@@ -1564,6 +1630,12 @@ class Game:
                 p = s.permanents[i]
                 p.temporary_keywords = tuple(dict.fromkeys((*p.temporary_keywords, "vigilance")))
             self.emit("temporary_keywords", instance_ids=list(affected), keywords=["vigilance"])
+        elif effect.effect == "team_hexproof_indestructible":
+            affected = tuple(s.permanents)
+            for i in affected:
+                p = s.permanents[i]
+                p.temporary_keywords = tuple(sorted(set(p.temporary_keywords) | {"hexproof", "indestructible"}))
+            self.emit("temporary_keywords", instance_ids=list(affected), keywords=["hexproof", "indestructible"])
         elif effect.effect == "animate_self":
             if source in s.permanents and s.zone_versions[source] == item.source_version:
                 self._animate(source, 6, ("Nightmare", "God"), ("menace", "deathtouch"), ("Legendary",))
@@ -1637,7 +1709,7 @@ class Game:
             s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
             self.emit("resolve", instance_id=i, destination="graveyard")
         elif b.land_aura is not None:
-            if not self._aura_target_legal(b.land_aura, item.target_id, item.target_version):
+            if not self._aura_target_legal(b.land_aura, item.target_id, item.target_version, targeted=True):
                 s.move(i, Zone.RESOLVING, Zone.GRAVEYARD)
                 self.emit("aura_fizzled", instance_id=i, target_id=item.target_id)
                 return
@@ -1688,6 +1760,10 @@ class Game:
                 elif item.kind == "activation":
                     if item.event == "animate_land":
                         self._animate_land(item)
+                    elif item.event == "equip":
+                        self._equip(item)
+                    elif item.event == "tutor_enchantment_top":
+                        self._tutor_enchantment_top(item.source_id)
                     elif item.event == "self_indestructible":
                         i = item.source_id
                         if i in self.state.permanents and self.state.zone_versions[i] == item.source_version:
@@ -1723,7 +1799,7 @@ class Game:
             locked_cost = self.casting_cost(i) if action.kind == "cast" else None
             self._pay_mana(payment, i)
             if action.kind == "activate":
-                spec = self.behavior(i).activation
+                spec = self.activation_spec(i)
                 item = replace(self._item("activation", i, i, event=spec.effect),
                                target_id=action.target_id, target_version=s.zone_versions[action.target_id] if action.target_id is not None else None)
                 if spec.tap_source:
@@ -1735,15 +1811,15 @@ class Game:
                     if i == s.commander_id:
                         self._commander_pending = (Zone.EXILE, s.zone_versions[i])
                     self._release_linked_exiles()
-                if action.sacrifice_id is not None:
-                    victim = action.sacrifice_id
+                victim = i if spec.sacrifice_source else action.sacrifice_id
+                if victim is not None:
                     self._move_to_graveyard_batch((victim,), {victim: "sacrifice_cost"})
                     if s.outcome:
                         return
                     self.emit("sacrifice", instance_id=victim, source_id=i, reason="activation_cost")
                 self.emit("activate", instance_id=i, target_id=action.target_id, effect=spec.effect,
                           tap_source=spec.tap_source, exile_source=spec.exile_source,
-                          sacrifice_id=action.sacrifice_id)
+                          sacrifice_id=victim)
                 self.stack.append(item)
                 self.emit("stack_push", item_id=item.item_id, stack_kind="activation", source_id=i)
                 self._priority_boundary()
@@ -1873,7 +1949,8 @@ class Game:
         stats = battlefield_characteristics(self)
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
-        return {"schema_version": 13, "checkpoint": "M1-linked-exile",
+        keywords = battlefield_keywords(self, stats=stats)
+        return {"schema_version": 14, "checkpoint": "M1-protection",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -1886,9 +1963,8 @@ class Game:
                 "final_zones": {z.value: list(ids) for z, ids in s.zones.items()},
                 "final_permanents": {i: asdict(p) for i, p in s.permanents.items()},
                 "final_characteristics": {i: {"types": list(t), "subtypes": list(subtypes[i]),
-                    "supertypes": list(supertypes[i]), **(
-                    {"power": stats[i].power, "toughness": stats[i].toughness,
-                     "keywords": sorted(stats[i].keywords)} if i in stats else {})}
+                    "supertypes": list(supertypes[i]), "keywords": sorted(keywords[i]), **(
+                    {"power": stats[i].power, "toughness": stats[i].toughness} if i in stats else {})}
                     for i, t in effective.items()},
                 "action_limit_per_main": action_limit, "outcome": s.outcome,
                 "token_limit": self.token_limit, "stack_limit": self.stack_limit,

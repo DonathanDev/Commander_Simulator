@@ -260,7 +260,7 @@ class TriggerTokenTests(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a["outcome"], "horizon")
         self.assertGreater(a["snapshots"][-1]["tokens"], 0)
-        self.assertEqual(a["schema_version"], 13)
+        self.assertEqual(a["schema_version"], 14)
         self.assertEqual(a["pending_stack"], [])
 
     def test_invalid_behavior_definitions(self):

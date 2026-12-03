@@ -71,3 +71,7 @@ Four reviewed Saga handlers support entry and turn-based lore counters, simultan
 ## M1 checkpoint P — linked duration exile
 
 Battle at the Helvault can now choose a legal own permanent and track its exile until the original Saga object leaves. Grasp of Fate and Cast Out are authored for the inert-opponent solo scope; Cast Out adds fixed colored cycling. Replay schema v13 records live exile links and departure/return events. See [checkpoint P](docs/DEVELOPMENT.md#m1-checkpoint-p--linked-duration-exile). Historical coverage is 78/100 physical cards; 22 remain gated. Opponent ownership/targets, flash response windows and Oubliette phasing remain unsupported.
+
+## M1 checkpoint Q — protection, hybrid mana and Equipment
+
+Five additional reviewed handlers implement Greater Auramancy, Sterling Grove, Privileged Position, Heroic Intervention and Lightning Greaves. Shroud and hexproof distinguish own versus opposing targeting, Equipment uses fresh zone-object identity, and fixed two-color hybrid costs retain their alternative colored requirements. Replay schema v14 exposes keywords on all permanents. See [checkpoint Q](docs/DEVELOPMENT.md#m1-checkpoint-q--protection-hybrid-mana-and-equipment). Historical coverage is 83/100 physical cards; 17 remain gated. No opponent response windows or simulated defensive threat decisions yet.

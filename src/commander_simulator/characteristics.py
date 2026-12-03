@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import re
 
 
-KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible", "flying", "menace", "deathtouch", "trample")
+KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible", "flying", "menace", "deathtouch", "trample", "shroud", "hexproof")
 
 
 @dataclass(frozen=True)
@@ -159,12 +159,56 @@ def _anthem_adjustments(types, subtypes, own_other, counts):
     return power, toughness, frozenset(keywords)
 
 
+def _extra_keyword_grants(game, types):
+    """Authored all-permanent protection and equipment grants (layer 6)."""
+    s = game.state
+    shroud = sum(game.behavior(i).shroud_other_enchantments for i in types)
+    enchanted_shroud = any(game.behavior(i).shroud_enchanted_creatures for i in types)
+    hexproof = sum(game.behavior(i).hexproof_other_permanents for i in types)
+    grants = {}
+    if shroud or hexproof:
+        for i, t in types.items():
+            b = game.behavior(i)
+            if "Enchantment" in t and shroud > int(b.shroud_other_enchantments):
+                grants.setdefault(i,set()).add("shroud")
+            if hexproof > int(b.hexproof_other_permanents):
+                grants.setdefault(i,set()).add("hexproof")
+    for i,p in s.permanents.items():
+        b=game.behavior(i)
+        target=p.attached_to
+        if (target not in types or "Creature" not in types[target]
+                or s.zone_versions[target]!=p.attached_to_version):
+            continue
+        if enchanted_shroud and b.land_aura is not None:
+            grants.setdefault(target,set()).add("shroud")
+        if b.equipment_keywords and target != i and "Creature" not in types[i]:
+            grants.setdefault(target,set()).update(b.equipment_keywords)
+    return grants
+
+
+def battlefield_keywords(game, *, stats=None) -> dict[str, frozenset[str]]:
+    """Effective keywords for every permanent, including noncreatures."""
+    types = battlefield_types(game)
+    stats = battlefield_characteristics(game) if stats is None else stats
+    extra = _extra_keyword_grants(game, types)
+    result = {}
+    for i,t in types.items():
+        if i in stats:
+            result[i]=stats[i].keywords
+            continue
+        b, p = game.behavior(i),game.state.permanents[i]
+        result[i] = (frozenset(k for k in KEYWORDS if getattr(b,k,False))
+                     | frozenset(p.temporary_keywords) | frozenset(extra.get(i,())))
+    return result
+
+
 def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
     """Layers 4, 6, 7a, 7b and 7c for the authored subset."""
     battlefield = _battlefield(game)
     enchantments = _enchantment_count(game, battlefield)
     animated_sources = _animation_sources(game, battlefield, enchantments)
     types = battlefield_types(game)
+    extra_keywords = _extra_keyword_grants(game, types)
     source_anthems = {i: _source_anthems(game, i, enchantments) for i in battlefield}
     counts = Counter()
     for weights in source_anthems.values():
@@ -208,7 +252,7 @@ def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
         result[i] = EffectiveCreature(
             None if base_p is None else base_p + bonus_p + counters,
             None if base_t is None else base_t + bonus_t + counters,
-            intrinsic | grants | frozenset(getattr(permanent, "temporary_keywords", ()))
+            intrinsic | grants | frozenset(extra_keywords.get(i, ())) | frozenset(getattr(permanent, "temporary_keywords", ()))
             | frozenset(temp.keywords if temp else ()))
     return result
 

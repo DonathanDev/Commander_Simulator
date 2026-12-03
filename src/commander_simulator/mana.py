@@ -2,7 +2,8 @@
 
 A source may be activated at most once per plan. Only unconditional
 tap-based mana abilities are represented here; other activation costs,
-restrictions, hybrid, phyrexian, snow and X require future rules support.
+restrictions, phyrexian, monocolored hybrid (twobrid), snow and X require
+future rules support. Ordinary two-color hybrid symbols are supported.
 """
 from dataclasses import dataclass
 import re
@@ -27,33 +28,63 @@ def _add(a: Vector, b: Vector) -> Vector:
 class ManaCost:
     generic: int
     required: Vector = ZERO
+    hybrid: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self):
         if type(self.generic) is not int or self.generic < 0:
             raise ValueError("Generic cost must be a nonnegative integer")
         _validate(self.required)
+        if not isinstance(self.hybrid, tuple) or any(
+                not isinstance(pair, tuple) or len(pair) != 2
+                or any(not isinstance(c, str) or len(c) != 1 or c not in SYMBOLS[:5] for c in pair)
+                or pair[0] == pair[1] for pair in self.hybrid):
+            raise ValueError("Hybrid symbols require pairs of distinct WUBRG colors")
 
     @classmethod
     def parse(cls, raw: str) -> "ManaCost":
-        if not re.fullmatch(r"(?:\{(?:[0-9]+|[WUBRGC])\})+", raw):
+        if not isinstance(raw, str) or not re.fullmatch(r"(?:\{(?:[0-9]+|[WUBRGC]|[WUBRG]/[WUBRG])\})+", raw):
             raise ValueError(f"Unsupported or malformed mana cost: {raw!r}")
         symbols = re.findall(r"\{([^}]+)\}", raw)
         return cls(sum(int(s) for s in symbols if s.isdigit()),
-                   mana(*(s for s in symbols if not s.isdigit())))
+                   mana(*(s for s in symbols if not s.isdigit() and "/" not in s)),
+                   tuple(tuple(s.split("/")) for s in symbols if "/" in s))
 
     @property
     def total(self) -> int:
-        return self.generic + sum(self.required)
+        return self.generic + sum(self.required) + len(self.hybrid)
+
+    @property
+    def color_needs(self) -> Vector:
+        """Potential demand by color, not simultaneously mandatory pips.
+
+        Each hybrid symbol contributes to both alternative colors here.
+        Useful for source caps and heuristic mana-base planning, but use
+        requirement_options() or plan_payment() to establish castability.
+        """
+        if not self.hybrid:
+            return self.required
+        return tuple(fixed + sum(c in pair for pair in self.hybrid)
+                     for c, fixed in zip(SYMBOLS, self.required))
+
+    def requirement_options(self) -> tuple[Vector, ...]:
+        """All distinct fixed colored requirements, in deterministic order."""
+        if not self.hybrid:
+            return (self.required,)
+        options = {self.required}
+        for pair in self.hybrid:
+            pip_options = tuple(mana(c) for c in pair)
+            options = {_add(vector, pip) for vector in options for pip in pip_options}
+        return tuple(sorted(options))
 
     def reduce_generic(self, amount: int) -> "ManaCost":
         if type(amount) is not int or amount < 0:
             raise ValueError("Reduction must be a nonnegative integer")
-        return ManaCost(max(0, self.generic - amount), self.required)
+        return ManaCost(max(0, self.generic - amount), self.required, self.hybrid)
 
     def add_generic(self, amount: int) -> "ManaCost":
         if type(amount) is not int or amount < 0:
             raise ValueError("Additional cost must be a nonnegative integer")
-        return ManaCost(self.generic + amount, self.required)
+        return ManaCost(self.generic + amount, self.required, self.hybrid)
 
 @dataclass(frozen=True)
 class ManaSource:
@@ -98,7 +129,8 @@ def plan_payment(cost: ManaCost, sources: tuple[ManaSource, ...],
     if len({s.source_id for s in sources}) != len(sources):
         raise ValueError("Duplicate mana source ID")
     available = sorted((s for s in sources if s.available), key=lambda s: s.source_id)
-    caps = tuple(n + cost.generic for n in cost.required)
+    caps = tuple(n + cost.generic for n in cost.color_needs)
+    requirements = cost.requirement_options()
 
     def key(values: Vector) -> Vector:
         return tuple(min(n, cap) for n, cap in zip(values, caps))
@@ -124,13 +156,26 @@ def plan_payment(cost: ManaCost, sources: tuple[ManaSource, ...],
                     updated[state] = record
         states = updated
 
-    feasible = [r for r in states.values()
-                if all(n >= required for n, required in zip(r[1], cost.required))
-                and sum(r[1]) >= cost.total]
+    if not cost.hybrid:
+        # Preserve the simple hot path for conventional fixed costs.
+        feasible = [(r, cost.required) for r in states.values()
+                    if all(n >= required for n, required in zip(r[1], cost.required))
+                    and sum(r[1]) >= cost.total]
+    else:
+        feasible = []
+        for record in states.values():
+            if sum(record[1]) < cost.total:
+                continue
+            # Choose one complete assignment, rather than greedily spending
+            # hybrid symbols, so overlapping alternatives cannot strand a pip.
+            required = next((option for option in requirements
+                             if all(n >= r for n, r in zip(record[1], option))), None)
+            if required is not None:
+                feasible.append((record, required))
     if not feasible:
         return None
-    activations, generated, _ = min(feasible, key=score)
-    spent = list(cost.required)
+    (activations, generated, _), required = min(feasible, key=lambda pair: score(pair[0]))
+    spent = list(required)
     remaining_generic = cost.generic
     # Spend colorless first, then abundant colors. Preserve unused mana.
     order = sorted(range(6), key=lambda i: (i != 5, -(generated[i] - spent[i]), i))

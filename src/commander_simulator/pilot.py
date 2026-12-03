@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v10"
+    name = "development-v11"
 
     def choose(self, game, actions):
         if not actions:
@@ -19,6 +19,21 @@ class DevelopmentPilot:
                 tapped = game.land_would_enter_tapped(action.instance_id)
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
             if action.kind == "activate":
+                spec = game.activation_spec(action.instance_id)
+                if spec.effect == "equip":
+                    from .game_state import Phase
+                    if not game.combat_enabled or game.state.phase != Phase.MAIN1:
+                        return -1
+                    target = game.state.permanents[action.target_id]
+                    attached = game.state.permanents[action.instance_id].attached_to
+                    current = game.state.permanents.get(attached)
+                    if target.tapped or target.entered_turn != game.state.turn:
+                        return -1
+                    if current and current.entered_turn == game.state.turn and not current.tapped:
+                        return -1
+                    return 45
+                if spec.sacrifice_source:
+                    return 50 if game.snapshot()["draw_engines"] == 0 else -1
                 if b.activation.sacrifice_other_enchantment:
                     # No opponent response windows yet: avoid speculative sacrifices.
                     return -1
@@ -48,6 +63,8 @@ class DevelopmentPilot:
                 hand_lands = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
                 board_lands = sum(game.state.definition(i).is_land for i in game.state.permanents)
                 return 20 if hand_lands >= 2 and board_lands >= 4 else -1
+            if any(e.effect == "team_hexproof_indestructible" for e in b.resolve_effects):
+                return -1
             if any(e.effect == "return_distinct_permanents" for e in b.resolve_effects):
                 from .game_state import Zone
                 # Hold a seven-mana recursion spell instead of wasting it
@@ -85,6 +102,8 @@ class DevelopmentPilot:
             if action.kind == "activate":
                 if action.sacrifice_id is not None:
                     return -score(action), 0, 0, action.instance_id, action.sacrifice_id, ""
+                if action.target_id is None:
+                    return -score(action), 0, 0, action.instance_id, "", ""
                 target = game.behavior(action.target_id)
                 return -score(action), 0, -target.token_multiplier, action.instance_id, action.target_id, ""
             if action.target_id is not None:
@@ -170,13 +189,22 @@ class DevelopmentPilot:
         for i in s.zones[Zone.HAND] + s.zones[Zone.COMMAND]:
             d = s.definition(i)
             if not d.is_land:
-                for n, required in enumerate(d.fixed_cost().required[:5]):
+                for n, required in enumerate(d.fixed_cost().color_needs[:5]):
                     demand[n] += required
         supply = [0] * 5
         for source in game.sources():
             for n in range(5):
                 supply[n] += max(option[n] for option in source.options)
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
+
+    def choose_tutor_enchantment(self, game, source, candidates):
+        def rank(i):
+            b = game.behavior(i)
+            draws = any(a.event != "self_enter" and any(e.effect == "draw" for e in a.effects())
+                        for a in b.triggered_abilities())
+            return (not draws, -b.token_multiplier, game.state.definition(i).fixed_cost().total,
+                    game.state.definition(i).name, i)
+        return min(candidates, key=rank)
 
     def choose_tutor_graveyard(self, game, source, candidates):
         def score(i):
@@ -215,7 +243,7 @@ class DevelopmentPilot:
         for i in game.state.zones[Zone.HAND] + game.state.zones[Zone.COMMAND]:
             d = game.state.definition(i)
             if not d.is_land:
-                for n, required in enumerate(d.fixed_cost().required[:5]):
+                for n, required in enumerate(d.fixed_cost().color_needs[:5]):
                     demand[n] += required
         return SYMBOLS[max(range(5), key=lambda n: demand[n])]
 

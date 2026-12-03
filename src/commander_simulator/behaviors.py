@@ -100,14 +100,18 @@ class ActivationSpec:
     tap_source: bool = False
     exile_source: bool = False
     sacrifice_other_enchantment: bool = False
+    sacrifice_source: bool = False
 
     def __post_init__(self):
         ManaCost.parse(self.mana_cost)
-        if (type(self.tap_source) is not bool or type(self.exile_source) is not bool
-                or type(self.sacrifice_other_enchantment) is not bool
-                or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land", "self_indestructible"}
+        if (any(type(v) is not bool for v in (self.tap_source,self.exile_source,
+                self.sacrifice_other_enchantment,self.sacrifice_source))
+                or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land",
+                                       "self_indestructible", "tutor_enchantment_top", "equip"}
                 or self.sacrifice_other_enchantment != (self.effect == "self_indestructible")
-                or (self.tap_source or self.exile_source if self.effect in {"animate_land", "self_indestructible"}
+                or self.sacrifice_source != (self.effect == "tutor_enchantment_top")
+                or (self.tap_source or self.exile_source if self.effect in
+                    {"animate_land","self_indestructible","tutor_enchantment_top","equip"}
                     else self.tap_source == self.exile_source)):
             raise ValueError("Unsupported activation")
 
@@ -138,7 +142,7 @@ class EffectSpec:
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
                                "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
                                "opponent_nonland_destroy", "opponent_sacrifice_creature_planeswalker", "opponent_discard",
-                               "return_creature_planeswalker_battlefield", "helvault_exile", "grasp_exile", "opponent_nonland_exile"):
+                               "return_creature_planeswalker_battlefield", "helvault_exile", "grasp_exile", "opponent_nonland_exile", "team_hexproof_indestructible"):
             raise ValueError("Unsupported effect")
         if (self.effect == "add_named_counters") != (self.counter_name is not None):
             raise ValueError("Named counter effect requires a counter name")
@@ -251,6 +255,13 @@ class Behavior:
     deathtouch: bool = False
     saga_chapters: tuple[TriggerSpec, ...] = ()
     cycling_cost: str | None = None
+    shroud: bool = False
+    hexproof: bool = False
+    shroud_other_enchantments: bool = False
+    shroud_enchanted_creatures: bool = False
+    hexproof_other_permanents: bool = False
+    equipment_keywords: tuple[str, ...] = ()
+    equip_cost: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.saga_chapters, tuple) or len(self.saga_chapters) > 10
@@ -269,6 +280,13 @@ class Behavior:
             raise ValueError("Invalid activation specification")
         if self.land_entry is not None and (not isinstance(self.land_entry, LandEntrySpec) or self.enters_tapped):
             raise ValueError("Conditional land entry cannot combine with unconditional tapped entry")
+        if (not isinstance(self.equipment_keywords, tuple)
+                or not set(self.equipment_keywords) <= set(KEYWORDS)
+                or bool(self.equipment_keywords) != (self.equip_cost is not None)
+                or (self.equip_cost is not None and self.activation is not None)):
+            raise ValueError("Invalid equipment behavior")
+        if self.equip_cost is not None:
+            ManaCost.parse(self.equip_cost)
         if self.cycling_cost is not None:
             if not isinstance(self.cycling_cost, str) or self.cycling_generic:
                 raise ValueError("Use a single fixed cycling cost")
@@ -283,7 +301,9 @@ class Behavior:
             raise ValueError("Invalid land Aura specification")
         if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
                                               self.indestructible, self.trample, self.flying, self.menace, self.deathtouch, self.land_mana_echo,
-                                              self.reduce_by_noncreature_enchantment_mv)):
+                                              self.reduce_by_noncreature_enchantment_mv, self.shroud, self.hexproof,
+                                              self.shroud_other_enchantments, self.shroud_enchanted_creatures,
+                                              self.hexproof_other_permanents)):
             raise ValueError("Invalid keyword flag")
         if not isinstance(self.anthems, tuple) or any(not isinstance(a, AnthemSpec) for a in self.anthems):
             raise ValueError("Invalid anthem specification")

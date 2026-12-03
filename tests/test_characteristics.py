@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
+from commander_simulator.behaviors import Behavior
 from commander_simulator.cards import CardDefinition, Coverage
 from commander_simulator.characteristics import (
     AnthemSpec, EffectiveCreature, battlefield_characteristics,
@@ -18,10 +19,7 @@ def definition(card_id, *, types=("Creature",), subtypes=(), power="2", toughnes
 
 
 def behavior(anthems=(), **keywords):
-    return SimpleNamespace(
-        anthems=anthems,
-        **{k: keywords.get(k, False) for k in ("haste", "vigilance", "lifelink", "indestructible")},
-    )
+    return Behavior(anthems=anthems, **keywords)
 
 
 class Fixture:
@@ -40,7 +38,7 @@ class Fixture:
         self.behaviors[instance] = authored_behavior or behavior()
         self.state.zones[Zone.BATTLEFIELD].append(instance)
         self.state.permanents[instance] = SimpleNamespace(
-            plus_counters=plus, minus_counters=minus,
+            plus_counters=plus, minus_counters=minus, attached_to=None,
         )
 
     def behavior(self, instance):

@@ -11,7 +11,7 @@ class ManaTests(unittest.TestCase):
         self.assertEqual(cost.add_generic(4).total, 9)
 
     def test_invalid_symbols(self):
-        for cost in ("{X}{G}", "{W/U}", "{S}", "{B/P}", "", "{-1}"):
+        for cost in ("{X}{G}", "{W/W}", "{C/U}", "{2/W}", "{S}", "{B/P}", "", "{-1}"):
             with self.subTest(cost=cost), self.assertRaises(ValueError):
                 ManaCost.parse(cost)
 

@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 67)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 72)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -574,4 +574,46 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],13)
+        self.assertEqual(a["schema_version"],14)
+
+    def test_actual_protection_hybrid_equipment_and_tutor(self):
+        from commander_simulator.characteristics import battlefield_keywords
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Greater Auramancy", "Sterling Grove", "Privileged Position",
+                 "Heroic Intervention", "Lightning Greaves", "Sanctum Weaver", "Forest")
+        main = names + ("Enchantress's Presence",) + ("Forest",) * 91
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()))
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42,
+                 fixed_order=main, combat=True)
+        g.state.turn = 5
+        g.enter_phase(Phase.MAIN1)
+        aur, grove, pos, heroic, greaves, weaver, forest = g.state.zones[Zone.HAND]
+        pilot = DevelopmentPilot()
+        def cast(i, *symbols):
+            g.state.mana_pool = mana(*symbols)
+            g.execute(next(a for a in g.legal_actions() if a.kind == "cast" and a.instance_id == i), pilot=pilot)
+        g.state.move(forest, Zone.HAND, Zone.BATTLEFIELD)
+        cast(weaver, "G", "G")
+        cast(greaves, "C", "C")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == greaves
+                       and a.target_id == weaver), pilot=pilot)
+        self.assertTrue({"haste", "shroud"} <= battlefield_keywords(g)[weaver])
+        cast(pos, "G", "W", "G", "C", "C")
+        self.assertEqual(g.state.definition(pos).mana_value, 5)
+        self.assertTrue(g.can_target(forest))
+        self.assertFalse(g.can_target(forest, by_opponent=True))
+        self.assertTrue(g.can_target(pos, by_opponent=True))
+        cast(aur, "W", "C")
+        cast(grove, "G", "W")
+        self.assertFalse(g.can_target(aur))
+        self.assertFalse(g.can_target(grove))
+        cast(heroic, "C", "G")
+        self.assertTrue(all("indestructible" in v for v in battlefield_keywords(g).values()))
+        g.state.mana_pool = mana("C")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == grove and a.kind == "activate"), pilot=pilot)
+        self.assertIn(grove, g.state.zones[Zone.GRAVEYARD])
+        self.assertEqual(g.state.definition(g.state.zones[Zone.LIBRARY][0]).name, "Enchantress's Presence")
+        self.assertTrue(g.can_target(aur))
+        g._cleanup_effects()
+        self.assertNotIn("indestructible", battlefield_keywords(g)[forest])

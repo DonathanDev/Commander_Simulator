@@ -45,6 +45,15 @@ class CardDefinition:
     def is_land(self) -> bool:
         return "Land" in self.types
 
+    @property
+    def mana_value(self) -> int:
+        """Mana value for supported fixed costs; no mana cost has value zero.
+
+        X, unusual hybrid and other unsupported cost shapes still require
+        explicit rules support rather than an inferred value.
+        """
+        return 0 if self.mana_cost is None else self.fixed_cost().total
+
     def fixed_cost(self) -> ManaCost:
         if self.mana_cost is None:
             raise ValueError(f"{self.name} has no mana cost")
