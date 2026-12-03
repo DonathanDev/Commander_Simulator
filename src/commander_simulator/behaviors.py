@@ -138,7 +138,7 @@ class EffectSpec:
     counter_name: str | None = None
 
     def __post_init__(self):
-        if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
+        if self.effect not in ("composer_place", "draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
                                "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
