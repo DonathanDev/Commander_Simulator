@@ -39,3 +39,7 @@ The local SQLite reference layer now imports Scryfall Oracle cards, card rulings
 ## M1 checkpoint H — reviewed real cards
 
 The first handwritten handler pass supports 37 named cards in the four-player solo goldfish scope. Each handler is gated by its reviewed Oracle/rulings fingerprint and the pinned Comprehensive Rules hash. Audit the historical deck with `python -m commander_simulator.curated --database data/processed/mtg_knowledge.db --deck examples/anikthea-canonical.txt`. Add `--run --combat` only for supported decks; strict preflight rejects uncovered cards. See [checkpoint H](docs/DEVELOPMENT.md#m1-checkpoint-h--curated-real-card-catalog-first-pass) for coverage, smoke fixture commands and limitations. The historical list has not reached runnable coverage yet.
+
+## M1 checkpoint I — advanced land mechanics
+
+13 more actual land handlers now support conditional tapped entry, life and reveal choices, basic-land requirements, mandatory bounce, scry 1 and main-phase cycling. Replay schema v6 and development pilot v3 record choices and life payments. See [checkpoint I](docs/DEVELOPMENT.md#m1-checkpoint-i--advanced-land-entry-bounce-scry-and-cycling). 59/100 historical Anikthea cards are now supported within the solo rules scope, including 32/35 land slots; real-deck preflight remains strict.

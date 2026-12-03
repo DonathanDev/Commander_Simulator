@@ -41,6 +41,25 @@ class LandSearchSpec:
             raise ValueError("Invalid land search subtype filters")
 
 @dataclass(frozen=True)
+class LandEntrySpec:
+    """Exactly one supported conditional tapped-entry replacement."""
+    pay_life: int = 0
+    reveal_subtypes: tuple[str, ...] = ()
+    basic_count: int = 0
+
+    def __post_init__(self):
+        if (type(self.pay_life) is not int or not 0 <= self.pay_life <= 10
+                or type(self.basic_count) is not int or not 0 <= self.basic_count <= 10):
+            raise ValueError("Invalid land entry requirement")
+        if (not isinstance(self.reveal_subtypes, tuple)
+                or len(set(self.reveal_subtypes)) != len(self.reveal_subtypes)
+                or any(t not in BASIC_LAND_TYPES for t in self.reveal_subtypes)):
+            raise ValueError("Invalid reveal land types")
+        if sum(bool(v) for v in (self.pay_life, self.reveal_subtypes, self.basic_count)) != 1:
+            raise ValueError("Exactly one conditional land entry requirement")
+
+
+@dataclass(frozen=True)
 class LandAuraSpec:
     """Controlled-land Aura that adds mana when the enchanted land taps for mana."""
     land_subtype: str | None = None
@@ -70,7 +89,7 @@ class EffectSpec:
     def __post_init__(self):
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
-                               "copy_subject", "add_plus_counters", "add_minus_counters", "search_land"):
+                               "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand"):
             raise ValueError("Unsupported effect")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
@@ -78,7 +97,7 @@ class EffectSpec:
             raise ValueError("Token template required only for create_token")
         if (self.effect == "search_land") != isinstance(self.land_search, LandSearchSpec) or (self.effect != "search_land" and self.land_search is not None):
             raise ValueError("Land search effect requires a search specification")
-        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject"} and self.amount != 1:
+        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject", "scry", "return_land_hand"} and self.amount != 1:
             raise ValueError("Single-object effect requires amount 1")
 
 @dataclass(frozen=True)
@@ -142,8 +161,14 @@ class Behavior:
     extra_land_plays: int = 0
     all_basic_land_types: bool = False
     land_aura: LandAuraSpec | None = None
+    land_entry: LandEntrySpec | None = None
+    cycling_generic: int = 0
 
     def __post_init__(self):
+        if self.land_entry is not None and (not isinstance(self.land_entry, LandEntrySpec) or self.enters_tapped):
+            raise ValueError("Conditional land entry cannot combine with unconditional tapped entry")
+        if type(self.cycling_generic) is not int or not 0 <= self.cycling_generic <= 10:
+            raise ValueError("Invalid cycling cost")
         if type(self.extra_land_plays) is not int or not 0 <= self.extra_land_plays <= 10:
             raise ValueError("Invalid extra land play allowance")
         if type(self.all_basic_land_types) is not bool:

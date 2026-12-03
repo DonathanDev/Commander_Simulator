@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v2"
+    name = "development-v3"
 
     def choose(self, game, actions):
         if not actions:
@@ -13,7 +13,16 @@ class DevelopmentPilot:
             d = game.state.definition(action.instance_id)
             b = game.behavior(action.instance_id)
             if action.kind == "land":
-                return 100 if not b.enters_tapped else 90
+                bounce = any(t.effect == "return_land_hand" for t in b.triggers)
+                if bounce and not any(game.state.definition(i).is_land for i in game.state.permanents):
+                    return 5
+                tapped = game.land_would_enter_tapped(action.instance_id)
+                return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
+            if action.kind == "cycle":
+                from .game_state import Zone
+                hand_lands = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
+                board_lands = sum(game.state.definition(i).is_land for i in game.state.permanents)
+                return 20 if hand_lands >= 2 and board_lands >= 4 else -1
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
             if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
@@ -24,7 +33,10 @@ class DevelopmentPilot:
             if b.draw_on_resolve or b.resolve_effects or b.draw_on_self_enter or b.triggers or b.token_multiplier != 1:
                 return 60
             return 30 + min(d.fixed_cost().total, 20)
-        deficit = self._color_needs(game) if any(a.chosen_color for a in actions) else (0,) * 5
+        advanced = any(a.kind == "land" and (game.behavior(a.instance_id).land_entry is not None
+            or game.behavior(a.instance_id).cycling_generic
+            or game.behavior(a.instance_id).triggers) for a in actions)
+        deficit = self._color_needs(game) if advanced or any(a.chosen_color for a in actions) else (0,) * 5
         def order(action):
             # Prefer a land that will still be untapped after paying for
             # its Aura, and a chosen color that helps current hand spells.
@@ -33,8 +45,16 @@ class DevelopmentPilot:
                 tapped = game.state.permanents[action.target_id].tapped or action.target_id in paid
                 color_value = deficit[SYMBOLS.index(action.chosen_color)] if action.chosen_color else 0
                 return -score(action), int(tapped), -color_value, action.instance_id, action.target_id, action.chosen_color or ""
+            if advanced and action.kind == "land":
+                d, b = game.state.definition(action.instance_id), game.behavior(action.instance_id)
+                options = b.mana_options + tuple(mana(c) for t, c in zip(BASIC_LAND_TYPES, SYMBOLS[:5])
+                                                   if t in d.subtypes)
+                coverage = sum(deficit[n] for n in range(5) if any(v[n] for v in options))
+                return -score(action), 0, -coverage, action.instance_id, "", ""
             return -score(action), 0, 0, action.instance_id, "", ""
         best = min(actions, key=order)
+        if score(best) < 0:
+            return None, "Preserve land card instead of cycling"
         return best, f"Development score {score(best)}; {len(actions)} legal choices"
 
     def discard(self, game):
@@ -86,6 +106,23 @@ class DevelopmentPilot:
                 supply[n] += max(option[n] for option in source.options)
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
 
+    def choose_return_land(self, game, source, candidates):
+        # A mandatory bounce may return itself. Prefer other tapped lands,
+        # avoid losing Auras, then prefer simpler/replayable lands.
+        def score(i):
+            attached = sum(p.attached_to == i for p in game.state.permanents.values())
+            return (i == source, attached, not game.state.permanents[i].tapped,
+                    bool(game.behavior(i).land_entry and game.behavior(i).land_entry.pay_life), i)
+        return min(candidates, key=score)
+
+    def choose_scry_bottom(self, game, top):
+        from .game_state import Zone
+        # Only look at the revealed card and visible state, never future draws.
+        h = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
+        lands = sum(game.state.definition(i).is_land for i in game.state.permanents)
+        need_land = h == 0 and lands < 5
+        return game.state.definition(top).is_land != need_land
+
     def choose_search_lands(self, game, candidates, maximum):
         # Prioritize untapped entries and colors needed by the visible hand.
         # Candidate identities are legitimately visible while searching;
@@ -102,7 +139,7 @@ class DevelopmentPilot:
             def score(i):
                 outs = options(i)
                 coverage = sum(need[n] for n in range(5) if any(v[n] for v in outs))
-                return (game.behavior(i).enters_tapped, -coverage, -len(outs),
+                return (game.land_would_enter_tapped(i), -coverage, -len(outs),
                         game.state.definition(i).name, i)
             i = min(remaining, key=score)
             selected.append(i)

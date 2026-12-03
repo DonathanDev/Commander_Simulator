@@ -4,13 +4,13 @@ from dataclasses import dataclass, asdict, replace
 import hashlib
 import json
 import random
-from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec
+from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec
 from .events import RulesEvent, StackItem
 from .characteristics import battlefield_characteristics
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
-from .mana import ManaSource, Payment, ZERO, SYMBOLS, mana, plan_payment
+from .mana import ManaSource, ManaCost, Payment, ZERO, SYMBOLS, mana, plan_payment
 from .opening import opening, LandPolicy
 
 @dataclass(frozen=True)
@@ -62,6 +62,8 @@ class Game:
                 raise ValueError(f"Outside commander color identity: {definition.name}")
             types = set(definition.types)
             b = behaviors[definition.card_id]
+            if (b.land_entry is not None or b.cycling_generic) and not definition.is_land:
+                raise ValueError(f"Land-only entry or cycling behavior: {definition.name}")
             if b.land_aura is not None and (types != {"Enchantment"} or "Aura" not in definition.subtypes
                     or b.mana_options or b.mana_count_type or b.enters_tapped or b.all_basic_land_types):
                 raise ValueError(f"Unsupported land Aura behavior: {definition.name}")
@@ -281,6 +283,13 @@ class Game:
             if d.is_land:
                 if s.lands_played < land_limit and i in s.zones[Zone.HAND]:
                     actions.append(Action("land", i))
+                cycling = self.behavior(i).cycling_generic
+                if cycling and i in s.zones[Zone.HAND]:
+                    cost = ManaCost(cycling)
+                    if cost not in payments:
+                        payments[cost] = plan_payment(cost, sources, s.mana_pool)
+                    if payments[cost] is not None:
+                        actions.append(Action("cycle", i, payments[cost]))
                 continue
             cost = d.fixed_cost()
             if i in s.zones[Zone.COMMAND]:
@@ -415,6 +424,10 @@ class Game:
         """Restricted simultaneous SBA waves, with re-evaluation to a fixed point."""
         s = self.state
         while not s.outcome:
+            if s.life <= 0:
+                s.outcome = "life_loss"
+                self.emit("life_loss", life=s.life)
+                return
             stats = battlefield_characteristics(self)
             reasons = {}
             for i, c in stats.items():
@@ -599,10 +612,66 @@ class Game:
         self._priority_boundary()
         self.resolve_stack()
 
-    def _enter(self, instance: str, source: Zone, *, force_tapped: bool = False):
+    def _reveal_candidates(self, instance: str, spec: LandEntrySpec) -> tuple[str, ...]:
+        # Printed hand subtypes, not effective battlefield types, and never itself.
+        return tuple(i for i in self.state.zones[Zone.HAND] if i != instance
+                     and set(self.state.definition(i).subtypes) & set(spec.reveal_subtypes))
+
+    def _basic_lands(self) -> int:
+        return sum(self.state.definition(i).is_land and "Basic" in self.state.definition(i).supertypes
+                   for i in self.state.permanents)
+
+    def land_would_enter_tapped(self, instance: str, *, force_tapped: bool = False) -> bool:
+        """Pure preview of the default entry choice; never pays or reveals."""
+        b, spec = self.behavior(instance), self.behavior(instance).land_entry
+        if force_tapped or b.enters_tapped:
+            return True
+        if spec is None:
+            return False
+        if spec.pay_life:
+            return self.state.life <= spec.pay_life
+        if spec.reveal_subtypes:
+            return not self._reveal_candidates(instance, spec)
+        return self._basic_lands() < spec.basic_count
+
+    def _entry_tapped(self, instance: str, *, force_tapped: bool = False) -> bool:
         s = self.state
-        b = self.behavior(instance)
-        tapped = force_tapped or b.enters_tapped
+        b, spec = self.behavior(instance), self.behavior(instance).land_entry
+        if spec is None:
+            return force_tapped or b.enters_tapped
+        if spec.pay_life:
+            can_pay = s.life >= spec.pay_life
+            choose = getattr(self._pilot, "choose_pay_entry_life", None)
+            paid = (choose(self, instance, spec.pay_life, force_tapped)
+                    if choose and can_pay else can_pay and s.life > spec.pay_life and not force_tapped)
+            if type(paid) is not bool:
+                raise ValueError("Invalid entry life choice")
+            if paid:
+                s.life -= spec.pay_life
+                self.emit("pay_life", source_id=instance, amount=spec.pay_life, reason="land_entry")
+            self.emit("land_entry_choice", instance_id=instance, requirement="pay_life",
+                      paid=paid, forced_tapped=force_tapped)
+            return force_tapped or not paid
+        if spec.reveal_subtypes:
+            candidates = self._reveal_candidates(instance, spec)
+            choose = getattr(self._pilot, "choose_reveal_land", None)
+            selected = (choose(self, instance, candidates, force_tapped) if choose and candidates
+                        else candidates[0] if candidates and not force_tapped else None)
+            if selected is not None and selected not in candidates:
+                raise ValueError("Invalid land reveal choice")
+            self.emit("land_entry_choice", instance_id=instance, requirement="reveal",
+                      revealed_id=selected, forced_tapped=force_tapped)
+            return force_tapped or selected is None
+        count = self._basic_lands()
+        self.emit("land_entry_choice", instance_id=instance, requirement="basic_count",
+                  count=count, required=spec.basic_count, forced_tapped=force_tapped)
+        return force_tapped or count < spec.basic_count
+
+    def _enter(self, instance: str, source: Zone, *, force_tapped: bool = False, land_play: bool = False):
+        s = self.state
+        tapped = self._entry_tapped(instance, force_tapped=force_tapped)
+        if land_play:
+            s.lands_played += 1
         s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
                   tapped=tapped, is_token=False)
@@ -786,8 +855,11 @@ class Game:
                 return
         self.emit("search_land", source_id=source, selected_ids=list(selected), maximum=maximum,
                   basic_only=spec.basic_only, subtypes=list(spec.subtypes), enters_tapped=spec.enters_tapped)
-        for i in selected:
-            tapped = spec.enters_tapped or self.behavior(i).enters_tapped
+        # Choose every replacement before moving any land in the batch.
+        # Earlier choices may pay life, but no simultaneously entering land
+        # counts toward another's pre-entry basic-land requirement.
+        entries = [(i, self._entry_tapped(i, force_tapped=spec.enters_tapped)) for i in selected]
+        for i, tapped in entries:
             s.move(i, Zone.LIBRARY, Zone.BATTLEFIELD, tapped=tapped)
             self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=tapped, is_token=False)
         if selected:
@@ -805,6 +877,28 @@ class Game:
                     break
         elif effect.effect == "search_land":
             self._search_land(effect.land_search, effect.amount, source)
+        elif effect.effect == "scry":
+            library = s.zones[Zone.LIBRARY]
+            if library:
+                top = library[0]
+                choose = getattr(self._pilot, "choose_scry_bottom", None)
+                bottom = choose(self, top) if choose else False
+                if type(bottom) is not bool:
+                    raise ValueError("Invalid scry choice")
+                if bottom:
+                    library.append(library.pop(0))
+                self.emit("scry", source_id=source, looked_id=top, bottom=bottom)
+            else:
+                self.emit("scry", source_id=source, looked_id=None, bottom=False)
+        elif effect.effect == "return_land_hand":
+            candidates = tuple(i for i in s.permanents if s.definition(i).is_land)
+            if candidates:
+                choose = getattr(self._pilot, "choose_return_land", None)
+                selected = choose(self, source, candidates) if choose else candidates[0]
+                if selected not in candidates:
+                    raise ValueError("Invalid mandatory return-land choice")
+                self.emit("return_land", source_id=source, selected_id=selected)
+                self.move_card(selected, Zone.BATTLEFIELD, Zone.HAND)
         elif effect.effect == "gain_life":
             s.life += effect.amount
             self.emit("gain_life", source_id=source, amount=effect.amount)
@@ -929,6 +1023,8 @@ class Game:
             try:
                 if item.kind == "spell":
                     self._resolve_spell(item)
+                elif item.kind == "cycle":
+                    self.draw(extra=True, source=item.source_id)
                 else:
                     self._resolve_trigger(item)
             finally:
@@ -948,8 +1044,7 @@ class Game:
             return
         self.emit("decision", action=action.kind, instance_id=i, name=d.name, reason=reason)
         if action.kind == "land":
-            s.lands_played += 1
-            self._enter(i, Zone.HAND)
+            self._enter(i, Zone.HAND, land_play=True)
         else:
             payment = action.payment
             assert payment is not None
@@ -961,6 +1056,17 @@ class Game:
             s.mana_spent += sum(payment.spent)
             self.emit("payment", instance_id=i, spent=list(payment.spent),
                       remaining=list(payment.remaining))
+            if action.kind == "cycle":
+                s.move(i, Zone.HAND, Zone.GRAVEYARD)
+                self.emit("cycle", instance_id=i, name=d.name)
+                self.emit("discard", instance_id=i, name=d.name, reason="cycling_cost")
+                item = self._item("cycle", i, i)
+                self.stack.append(item)
+                self.emit("stack_push", item_id=item.item_id, stack_kind="cycle", source_id=i)
+                self._priority_boundary()
+                self.resolve_stack()
+                s.assert_invariants()
+                return
             s.move(i, source, Zone.RESOLVING)
             s.spells_cast += 1
             if source == Zone.COMMAND:
@@ -1069,7 +1175,7 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 5, "checkpoint": "M1-land-ramp",
+        return {"schema_version": 6, "checkpoint": "M1-advanced-lands",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

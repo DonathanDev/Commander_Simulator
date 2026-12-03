@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, TokenSpec, TriggerSpec
+from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, LandEntrySpec, TokenSpec, TriggerSpec
 from .cards import CardCatalog, Coverage
 from .characteristics import AnthemSpec
 from .knowledge.repository import KnowledgeRepository
@@ -41,6 +41,27 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Bountiful Promenade": Behavior(mana_options=_options("GW")),
         "Undergrowth Stadium": Behavior(mana_options=_options("BG")),
         "Sandsteppe Citadel": Behavior(mana_options=_options("WBG"), enters_tapped=True),
+        "Canopy Vista": Behavior(land_entry=LandEntrySpec(basic_count=2)),
+        "Godless Shrine": Behavior(land_entry=LandEntrySpec(pay_life=2)),
+        "Overgrown Tomb": Behavior(land_entry=LandEntrySpec(pay_life=2)),
+        "Temple Garden": Behavior(land_entry=LandEntrySpec(pay_life=2)),
+        "Fortified Village": Behavior(mana_options=_options("GW"),
+            land_entry=LandEntrySpec(reveal_subtypes=("Forest", "Plains"))),
+        "Necroblossom Snarl": Behavior(mana_options=_options("BG"),
+            land_entry=LandEntrySpec(reveal_subtypes=("Swamp", "Forest"))),
+        "Shineshadow Snarl": Behavior(mana_options=_options("WB"),
+            land_entry=LandEntrySpec(reveal_subtypes=("Plains", "Swamp"))),
+        "Golgari Rot Farm": Behavior(mana_options=(mana("B", "G"),), enters_tapped=True,
+            triggers=(TriggerSpec("self_enter", "return_land_hand"),)),
+        "Selesnya Sanctuary": Behavior(mana_options=(mana("G", "W"),), enters_tapped=True,
+            triggers=(TriggerSpec("self_enter", "return_land_hand"),)),
+        "Temple of Malady": Behavior(mana_options=_options("BG"), enters_tapped=True,
+            triggers=(TriggerSpec("self_enter", "scry"),)),
+        "Temple of Plenty": Behavior(mana_options=_options("GW"), enters_tapped=True,
+            triggers=(TriggerSpec("self_enter", "scry"),)),
+        "Temple of Silence": Behavior(mana_options=_options("WB"), enters_tapped=True,
+            triggers=(TriggerSpec("self_enter", "scry"),)),
+        "Indatha Triome": Behavior(enters_tapped=True, cycling_generic=3),
         "Sol Ring": Behavior(mana_options=(mana("C", "C"),)),
         "Farseek": _search("Plains", "Island", "Swamp", "Mountain", tapped=True),
         "Nature's Lore": _search("Forest"),
