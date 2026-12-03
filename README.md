@@ -8,6 +8,11 @@ The original commander-sim executable analyzes opening hands. It imports a deck,
 
 - [Shared product and game design specification](docs/GDD.md)
 - [Setup, commands and current limitations](docs/DEVELOPMENT.md)
+- [Current technical handoff and recovery checklist](docs/HANDOFF.md)
+- [Standing development workflow](docs/DEVELOPMENT_WORKFLOW.md)
+- [Start a fresh development session](docs/NEW_SESSION.md)
+
+**Current stable gameplay:** checkpoint R (89/100 canonical physical cards historically validated). Checkpoint S is unfinished on `m1-paid-mana-foundation`; its default CI passed but actual-data validation remains outstanding. See the handoff before resuming.
 
 Python 3.12 or newer. Run from the repository root:
 
@@ -17,7 +22,7 @@ python -m unittest discover -s tests -v
 commander-sim examples/anikthea-historical.txt --lands examples/anikthea-lands.txt --games 10000 --seed 42
 ```
 
-M1 now adds card metadata, fixed colored-mana payment planning, a bounded solo turn engine and a synthetic eight-turn replay. Run the demo with python -m commander_simulator.demo --seed 42 --turns 8. The turn engine accepts only explicitly supported definitions. Real-card behaviors, combat, pressure and sideboard comparisons through turn 8 are not yet available. No claim of actual win rates or comprehensive card rules coverage.
+M1 now adds card metadata, fixed colored-mana payment planning, a bounded solo turn engine and a synthetic eight-turn replay. Run the demo with python -m commander_simulator.demo --seed 42 --turns 8. The turn engine accepts only explicitly supported definitions. At the initial M1 stage, real-card behaviors and combat were not yet available; later checkpoints below add bounded support. Opponent pressure and full-deck sideboard comparisons remain gated. No claim of actual win rates or comprehensive card rules coverage.
 
 Card evidence: the offline Scryfall bulk-data adapter imports card metadata and card-specific rulings for a deck and its candidates. See the M1 checkpoint C in docs/DEVELOPMENT.md for commands, review behavior and limitations. Imported cards remain metadata-only until their behaviors are explicitly implemented and tested.
 
