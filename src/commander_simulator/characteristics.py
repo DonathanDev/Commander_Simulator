@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import re
 
 
-KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible", "flying")
+KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible", "flying", "menace", "deathtouch", "trample")
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,22 @@ class AnimationSpec:
 
 
 @dataclass(frozen=True)
+class TemporaryAnimation:
+    timestamp: int
+    power: int
+    toughness: int
+    subtypes: tuple[str, ...]
+    supertypes: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if (type(self.timestamp) is not int or self.timestamp < 1
+                or type(self.power) is not int or type(self.toughness) is not int
+                or not set(self.keywords) <= set(KEYWORDS)):
+            raise ValueError("Invalid temporary animation")
+
+
+@dataclass(frozen=True)
 class EffectiveCreature:
     power: int | None
     toughness: int | None
@@ -95,8 +111,21 @@ def battlefield_types(game) -> dict[str, tuple[str, ...]]:
     """Layer 4: effective types for battlefield objects, not copied values."""
     battlefield = _battlefield(game)
     sources = _animation_sources(game, battlefield, _enchantment_count(game, battlefield))
-    return {i: tuple(dict.fromkeys((*d.types, "Creature"))) if _animated(d, i, sources) else d.types
+    return {i: tuple(dict.fromkeys((*d.types, "Creature")))
+            if _animated(d, i, sources) or getattr(game.state.permanents[i], "temporary_animation", None) else d.types
             for i in battlefield for d in (game.state.definition(i),)}
+
+
+def battlefield_subtypes(game) -> dict[str, tuple[str, ...]]:
+    return {i: tuple(dict.fromkeys((*game.state.definition(i).subtypes, *(
+                a.subtypes if (a := getattr(game.state.permanents[i], "temporary_animation", None)) else ()))))
+            for i in _battlefield(game)}
+
+
+def battlefield_supertypes(game) -> dict[str, tuple[str, ...]]:
+    return {i: tuple(dict.fromkeys((*game.state.definition(i).supertypes, *(
+                a.supertypes if (a := getattr(game.state.permanents[i], "temporary_animation", None)) else ()))))
+            for i in _battlefield(game)}
 
 
 def _source_anthems(game, instance, count):
@@ -140,7 +169,12 @@ def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
     counts = Counter()
     for weights in source_anthems.values():
         counts.update(weights)
-    subtype_counts = Counter(t for i in battlefield for t in game.state.definition(i).subtypes)
+    subtypes = battlefield_subtypes(game)
+    subtype_counts = Counter(t for i in battlefield for t in subtypes[i])
+    # Latest active static setter excluding the subject; all Starfields use
+    # the same value, so only the two latest timestamps are needed.
+    latest_sources = sorted(animated_sources, key=lambda i: (
+        getattr(game.state.permanents[i], "entered_timestamp", 0), i), reverse=True)[:2]
     cached_adjustments = {}
     result = {}
     for i in battlefield:
@@ -150,17 +184,23 @@ def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
         behavior = game.behavior(i)
         permanent = game.state.permanents[i]
         own_other = Counter({a: n for a, n in source_anthems[i].items() if a.other_only})
-        key = (types[i], definition.subtypes, frozenset(own_other.items()))
+        key = (types[i], subtypes[i], frozenset(own_other.items()))
         if key not in cached_adjustments:
-            cached_adjustments[key] = _anthem_adjustments(types[i], definition.subtypes, own_other, counts)
+            cached_adjustments[key] = _anthem_adjustments(types[i], subtypes[i], own_other, counts)
         bonus_p, bonus_t, grants = cached_adjustments[key]
         # Layer 7a: characteristic-defining abilities. Layer 7b:
         # Starfield overrides even an existing creature's base values.
         count_subtype = getattr(behavior, "pt_count_subtype", None)
         base_p = subtype_counts[count_subtype] if count_subtype else _fixed_pt(definition.power)
         base_t = subtype_counts[count_subtype] if count_subtype else _fixed_pt(definition.toughness)
+        temp = getattr(permanent, "temporary_animation", None)
+        static_timestamp = -1
         if _animated(definition, i, animated_sources):
             base_p = base_t = definition.fixed_cost().total if definition.mana_cost is not None else 0
+            static_timestamp = next(getattr(game.state.permanents[j], "entered_timestamp", 0)
+                                    for j in latest_sources if j != i)
+        if temp and temp.timestamp > static_timestamp:
+            base_p, base_t = temp.power, temp.toughness
         # Layer 7c: additive effects and counters. Layer 6 grants currently
         # only add keywords, so they commute with one another.
         counters = permanent.plus_counters - permanent.minus_counters
@@ -168,7 +208,8 @@ def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
         result[i] = EffectiveCreature(
             None if base_p is None else base_p + bonus_p + counters,
             None if base_t is None else base_t + bonus_t + counters,
-            intrinsic | grants)
+            intrinsic | grants | frozenset(getattr(permanent, "temporary_keywords", ()))
+            | frozenset(temp.keywords if temp else ()))
     return result
 
 

@@ -55,3 +55,7 @@ Land-Aura copies now make fresh attachment/color choices; unsupported Aura types
 ## M1 checkpoint L — continuous effects
 
 Starfield of Nyx, Boon of the Spirit Realm and Hallowed Haunting now support bounded continuous type/P/T layers, named counters and dynamic Spirit tokens. Effective battlefield types are separate from copiable definitions and used by combat, mana eligibility, death/entry triggers and populate. Replay schema v9 reports final effective characteristics. See [checkpoint L](docs/DEVELOPMENT.md#m1-checkpoint-l--continuous-effects-and-dynamic-characteristics). Historical coverage is 69/100 cards; strict preflight rejects the remaining 31. General continuous-effect dependencies and temporary effects remain unsupported.
+
+## M1 checkpoint M — modal triggers and temporary effects
+
+Felidar Retreat, Cacophony Unleashed and Destiny Spinner add stack-time modal choices, landfall, cast-dependent destruction, temporary animation and keyword effects, and bounded timestamp ordering with Starfield of Nyx. Replay schema v10 records the new state and events. See [checkpoint M](docs/DEVELOPMENT.md#m1-checkpoint-m--modal-triggers-and-temporary-effects). Historical coverage is 72/100 cards; 28 slots remain gated. Opposing counterspells, blocking and general continuous effects remain unimplemented.

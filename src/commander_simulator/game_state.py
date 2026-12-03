@@ -4,6 +4,7 @@ from enum import StrEnum
 from collections import Counter
 from .cards import CardDefinition
 from .behaviors import TokenSpec
+from .characteristics import TemporaryAnimation, KEYWORDS
 from .mana import Vector, ZERO, SYMBOLS
 
 class Zone(StrEnum):
@@ -44,6 +45,9 @@ class PermanentState:
     attached_to_version: int | None = None
     chosen_color: str | None = None
     named_counters: dict[str, int] = field(default_factory=dict)
+    entered_timestamp: int = 0
+    temporary_animation: TemporaryAnimation | None = None
+    temporary_keywords: tuple[str, ...] = ()
 
 
 def _valid_attachment_fields(target: str | None, version: int | None,
@@ -82,6 +86,11 @@ class GameState:
     commander_damage: int = 0
     attacks_declared: int = 0
     turn_combat_damage: int = 0
+    timestamp: int = 0
+
+    def next_timestamp(self) -> int:
+        self.timestamp += 1
+        return self.timestamp
 
     def __post_init__(self) -> None:
         # A card's stable instance ID is for replay; the version marks its
@@ -102,13 +111,15 @@ class GameState:
                 not _valid_attachment_fields(*a) or a[0] not in self.permanents
                 or self.zone_versions[a[0]] != a[1] for a in attachments)):
             raise ValueError("Invalid token attachments")
+        timestamp = self.next_timestamp() if instances else self.timestamp
         for index, c in enumerate(instances):
             self.cards[c.instance_id] = c
             self.zone_versions[c.instance_id] = 0
             self.zones[Zone.BATTLEFIELD].append(c.instance_id)
             target, version, color = attachments[index] if attachments is not None else (None, None, None)
             self.permanents[c.instance_id] = PermanentState(
-                self.turn, tapped, attached_to=target, attached_to_version=version, chosen_color=color)
+                self.turn, tapped, attached_to=target, attached_to_version=version, chosen_color=color,
+                entered_timestamp=timestamp)
         self.assert_invariants()
 
     def move(self, instance_id: str, source: Zone, destination: Zone,
@@ -135,7 +146,8 @@ class GameState:
         if destination == Zone.BATTLEFIELD:
             self.permanents[instance_id] = PermanentState(
                 self.turn, tapped, attached_to=attached_to,
-                attached_to_version=attached_to_version, chosen_color=chosen_color)
+                attached_to_version=attached_to_version, chosen_color=chosen_color,
+                entered_timestamp=self.next_timestamp())
         self.zone_versions[instance_id] += 1
         self.assert_invariants()
 
@@ -181,6 +193,13 @@ class GameState:
                 not isinstance(k, str) or not k.strip() or type(v) is not int or v < 0
                 for k, v in p.named_counters.items()) for p in self.permanents.values()):
             raise AssertionError("Invalid named counters")
+        if any(type(p.entered_timestamp) is not int or not 0 <= p.entered_timestamp <= self.timestamp
+               or (p.temporary_animation is not None and (
+                   not isinstance(p.temporary_animation, TemporaryAnimation)
+                   or not p.entered_timestamp <= p.temporary_animation.timestamp <= self.timestamp))
+               or not isinstance(p.temporary_keywords, tuple) or not set(p.temporary_keywords) <= set(KEYWORDS)
+               for p in self.permanents.values()):
+            raise AssertionError("Invalid continuous-effect metadata")
         if any(not _valid_attachment_fields(p.attached_to, p.attached_to_version, p.chosen_color)
                for p in self.permanents.values()):
             raise AssertionError("Invalid attachment metadata")

@@ -6,6 +6,7 @@ from .behaviors import TriggerSpec
 class RulesEvent:
     kind: str
     subjects: tuple[str, ...]
+    cast_entry: bool = False
 
 @dataclass(frozen=True)
 class StackItem:
@@ -21,3 +22,4 @@ class StackItem:
     target_id: str | None = None
     target_version: int | None = None
     chosen_color: str | None = None
+    mode_index: int | None = None

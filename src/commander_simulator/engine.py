@@ -6,7 +6,8 @@ import json
 import random
 from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec
 from .events import RulesEvent, StackItem
-from .characteristics import battlefield_characteristics, battlefield_types
+from .characteristics import (battlefield_characteristics, battlefield_types, battlefield_supertypes,
+                              battlefield_subtypes, TemporaryAnimation)
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
@@ -84,7 +85,7 @@ class Game:
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
                         or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation
-                        or b.animation or b.pt_count_subtype):
+                        or b.animation or b.pt_count_subtype or b.uncounterable_types):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -357,13 +358,25 @@ class Game:
                 (i in effective and s.permanents[i].entered_turn == s.turn
                  and "haste" not in effective[i].keywords)):
                 continue
-            candidates = self._graveyard_candidates(spec.effect)
+            candidates = (tuple(j for j in s.permanents if s.definition(j).is_land)
+                          if spec.effect == "animate_land" else self._graveyard_candidates(spec.effect))
             if not candidates:
                 continue
             eligible = tuple(source for source in sources if not (spec.tap_source and source.source_id == i))
             payment = plan_payment(ManaCost.parse(spec.mana_cost), eligible, s.mana_pool)
             if payment is not None:
                 actions.extend(Action("activate", i, payment, target) for target in candidates)
+                if spec.effect == "animate_land":
+                    # Preserve a target for combat when another legal payment
+                    # exists; still allow plans that tap the target itself.
+                    used = {a.source_id for a in payment.activations}
+                    for target in candidates:
+                        if target not in used:
+                            continue
+                        alternate = plan_payment(ManaCost.parse(spec.mana_cost),
+                            tuple(source for source in eligible if source.source_id != target), s.mana_pool)
+                        if alternate is not None:
+                            actions.append(Action("activate", i, alternate, target))
         return tuple(actions)
 
     def _item(self, kind, source, subject, event=None, effect=None, ability_index=0):
@@ -406,7 +419,8 @@ class Game:
                         ability.event == "self_" + event.kind and i == subject)
                     if (matches and (ability.subject_type is None or ability.subject_type in types)
                             and not (ability.other_only and i == subject)
-                            and not (ability.nontoken_only and s.cards[subject].is_token)):
+                            and not (ability.nontoken_only and s.cards[subject].is_token)
+                            and (not ability.cast_entry_only or event.cast_entry)):
                         if len(pending) + len(self.stack) >= self.stack_limit:
                             self._cap("stack_cap", limit=self.stack_limit, stage="discovery")
                             return
@@ -439,6 +453,14 @@ class Game:
         self.emit("trigger_order", item_ids=list(chosen), order="bottom_to_top")
         for key in chosen:
             item = by_id[key]
+            if item.effect.modes:
+                chooser = getattr(self._pilot, "choose_trigger_mode", None)
+                mode = chooser(self, item, item.effect.modes) if chooser else 0
+                if type(mode) is not int or not 0 <= mode < len(item.effect.modes):
+                    raise ValueError("Invalid trigger mode choice")
+                item = replace(item, mode_index=mode)
+                self.emit("trigger_mode", item_id=item.item_id, source_id=item.source_id,
+                          mode_index=mode, effect=item.effect.modes[mode].effect)
             if item.effect.effect in TARGETED_EFFECTS:
                 candidates = self._graveyard_candidates(item.effect.effect)
                 chooser = getattr(self._pilot, "choose_graveyard_target", None)
@@ -511,9 +533,10 @@ class Game:
                         or (aura.choose_color and p.chosen_color is None)):
                     reasons[i] = "illegal_attachment"
             legendary = {}
+            supertypes = battlefield_supertypes(self)
             for i in s.zones[Zone.BATTLEFIELD]:
                 d = s.definition(i)
-                if "Legendary" in d.supertypes:
+                if "Legendary" in supertypes[i]:
                     legendary.setdefault(d.name, []).append(i)
             for group in legendary.values():
                 if len(group) < 2:
@@ -627,6 +650,43 @@ class Game:
         self.emit("add_named_counters", instance_id=instance_id, counter_name=name, amount=amount)
         if not self._resolving:
             self._priority_boundary()
+
+    def _animate(self, instance_id, power, subtypes, keywords, supertypes=()):
+        s = self.state
+        if instance_id not in s.permanents:
+            return
+        effect = TemporaryAnimation(s.next_timestamp(), power, power, subtypes, supertypes, keywords)
+        s.permanents[instance_id].temporary_animation = effect
+        self.emit("temporary_animation", instance_id=instance_id, **asdict(effect))
+
+    def _animate_land(self, item: StackItem):
+        s = self.state
+        i = item.target_id
+        if (i not in s.permanents or not s.definition(i).is_land
+                or s.zone_versions[i] != item.target_version):
+            self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
+            return
+        count = sum("Enchantment" in t for t in battlefield_types(self).values())
+        self._animate(i, count, ("Elemental",), ("trample", "haste"))
+
+    def spell_is_uncounterable(self, instance_id: str) -> bool:
+        """Current static protection, not a general counterspell implementation."""
+        s = self.state
+        return (instance_id in s.zones[Zone.RESOLVING]
+                and any(set(self.behavior(i).uncounterable_types) & set(s.definition(instance_id).types)
+                        for i in s.permanents))
+
+    def _cleanup_effects(self):
+        """Damage and until-end-of-turn effects expire together before SBAs."""
+        s = self.state
+        for i, p in s.permanents.items():
+            if p.damage:
+                self.emit("damage_cleared", instance_id=i, amount=p.damage)
+                p.damage = 0
+            if p.temporary_animation or p.temporary_keywords:
+                self.emit("temporary_effects_expired", instance_id=i)
+                p.temporary_animation = None
+                p.temporary_keywords = ()
 
     def mark_damage(self, instance_id: str, amount: int):
         s = self.state
@@ -1175,6 +1235,28 @@ class Game:
         elif effect.effect == "add_named_counters":
             if source in s.permanents and s.zone_versions[source] == item.source_version:
                 self.add_named_counters(source, effect.counter_name, effect.amount)
+        elif effect.effect == "team_counters_vigilance":
+            # The affected set is fixed at resolution, not on trigger or later entries.
+            affected = tuple(i for i, t in battlefield_types(self).items() if "Creature" in t)
+            for i in affected:
+                self.add_counters(i, plus=effect.amount)
+                if s.outcome:
+                    return
+            for i in affected:
+                p = s.permanents[i]
+                p.temporary_keywords = tuple(dict.fromkeys((*p.temporary_keywords, "vigilance")))
+            self.emit("temporary_keywords", instance_ids=list(affected), keywords=["vigilance"])
+        elif effect.effect == "animate_self":
+            if source in s.permanents and s.zone_versions[source] == item.source_version:
+                self._animate(source, 6, ("Nightmare", "God"), ("menace", "deathtouch"), ("Legendary",))
+        elif effect.effect == "destroy_nonenchantment_creatures":
+            types = battlefield_types(self)
+            stats = battlefield_characteristics(self)
+            victims = tuple(i for i, t in types.items() if "Creature" in t and "Enchantment" not in t
+                            and "indestructible" not in stats[i].keywords)
+            self.emit("destroy_batch", source_id=source, instance_ids=list(victims))
+            if victims:
+                self._move_to_graveyard_batch(victims, {i: "destroy" for i in victims})
         elif effect.effect == "copy_subject":
             i = item.subject_id
             if i not in s.permanents or s.zone_versions[i] != item.subject_version:
@@ -1201,7 +1283,9 @@ class Game:
                 return
         if ability.once_each_turn:
             self._once_used.add(self._once_key(item))
-        for effect in ability.effects():
+        if ability.modes and item.mode_index is None:
+            raise ValueError("Modal trigger has no chosen mode")
+        for effect in ability.effects(item.mode_index):
             if s.outcome:
                 break
             self._resolve_effect(effect, item.source_id, item)
@@ -1239,14 +1323,14 @@ class Game:
                       target_version=item.target_version, chosen_color=color)
             self.emit("enter", instance_id=i, name=d.name, tapped=b.enters_tapped, is_token=False)
             self.emit("resolve", instance_id=i, destination="battlefield")
-            self._queue_triggers(RulesEvent("enter", (i,)))
+            self._queue_triggers(RulesEvent("enter", (i,), cast_entry=True))
         else:
             # Record the spell resolution before its newly discovered ETB
             # triggers are placed on the stack.
             s.move(i, Zone.RESOLVING, Zone.BATTLEFIELD, tapped=b.enters_tapped)
             self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=b.enters_tapped, is_token=False)
             self.emit("resolve", instance_id=i, destination="battlefield")
-            self._queue_triggers(RulesEvent("enter", (i,)))
+            self._queue_triggers(RulesEvent("enter", (i,), cast_entry=True))
 
     def resolve_stack(self):
         """Solo auto-pass priority; no responses or multiplayer APNAP."""
@@ -1270,7 +1354,10 @@ class Game:
                 elif item.kind == "cycle":
                     self.draw(extra=True, source=item.source_id)
                 elif item.kind == "activation":
-                    self._return_graveyard(item.event, item)
+                    if item.event == "animate_land":
+                        self._animate_land(item)
+                    else:
+                        self._return_graveyard(item.event, item)
                 else:
                     self._resolve_trigger(item)
             finally:
@@ -1332,7 +1419,7 @@ class Game:
             if source == Zone.COMMAND:
                 s.commander_casts += 1
             self.emit("cast", instance_id=i, name=d.name, origin=source.value,
-                      target_id=action.target_id)
+                      target_id=action.target_id, uncounterable=self.spell_is_uncounterable(i))
             item = self._item("spell", i, i)
             if action.target_id is not None:
                 item = replace(item, target_id=action.target_id,
@@ -1424,10 +1511,7 @@ class Game:
                         raise ValueError("Pilot selected invalid discard")
                     s.move(i, Zone.HAND, Zone.GRAVEYARD)
                     self.emit("discard", instance_id=i, name=s.definition(i).name)
-                for i, p in s.permanents.items():
-                    if p.damage:
-                        self.emit("damage_cleared", instance_id=i, amount=p.damage)
-                        p.damage = 0
+                self._cleanup_effects()
                 self._priority_boundary()
                 self.resolve_stack()
             s.assert_invariants()
@@ -1439,7 +1523,9 @@ class Game:
         self.emit("finished", outcome=s.outcome)
         effective = battlefield_types(self)
         stats = battlefield_characteristics(self)
-        return {"schema_version": 9, "checkpoint": "M1-continuous-effects",
+        subtypes = battlefield_subtypes(self)
+        supertypes = battlefield_supertypes(self)
+        return {"schema_version": 10, "checkpoint": "M1-modal-temporary",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -1451,7 +1537,8 @@ class Game:
                     for i, c in s.cards.items()},
                 "final_zones": {z.value: list(ids) for z, ids in s.zones.items()},
                 "final_permanents": {i: asdict(p) for i, p in s.permanents.items()},
-                "final_characteristics": {i: {"types": list(t), **(
+                "final_characteristics": {i: {"types": list(t), "subtypes": list(subtypes[i]),
+                    "supertypes": list(supertypes[i]), **(
                     {"power": stats[i].power, "toughness": stats[i].toughness,
                      "keywords": sorted(stats[i].keywords)} if i in stats else {})}
                     for i, t in effective.items()},

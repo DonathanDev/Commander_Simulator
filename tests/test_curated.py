@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 58)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 61)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -377,6 +377,68 @@ class ActualSnapshotTests(unittest.TestCase):
         self.assertEqual(g.state.life, 41)
         self.assertEqual(g.state.extra_draws, 2)
 
+    def test_actual_modal_and_temporary_card_interaction(self):
+        from commander_simulator.characteristics import battlefield_characteristics
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Felidar Retreat", "Destiny Spinner", "Cacophony Unleashed",
+                 "Forest", "Plains", "Swamp", "Doubling Season")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main, combat=True)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        for name in ("Felidar Retreat", "Destiny Spinner", "Doubling Season"):
+            g.state.move(ids[name], Zone.HAND, Zone.BATTLEFIELD)
+        class Cats(DevelopmentPilot):
+            def choose_trigger_mode(self, game, item, modes): return 0
+        action = next(a for a in g.legal_actions() if a.instance_id == ids["Forest"])
+        g.execute(action, pilot=Cats())
+        cats = [i for i in g.state.permanents if g.state.cards[i].is_token]
+        self.assertEqual(len(cats), 2)
+        g.state.mana_pool = mana("G","G","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.kind == "activate"
+                       and a.target_id == ids["Forest"]))
+        self.assertEqual(battlefield_characteristics(g)[ids["Forest"]].power, 3)
+        g.state.mana_pool = mana("B","B","G","G","G","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == ids["Cacophony Unleashed"]))
+        self.assertTrue(set(cats) <= g.state.ceased_tokens)
+        self.assertIn(ids["Forest"], g.state.zones[Zone.GRAVEYARD])
+        self.assertIn(ids["Destiny Spinner"], g.state.permanents)
+        self.assertEqual(battlefield_characteristics(g)[ids["Cacophony Unleashed"]].power, 6)
+
+    def test_actual_anikthea_cacophony_doubled_copy_legend_and_cleanup(self):
+        from commander_simulator.characteristics import battlefield_characteristics, battlefield_supertypes
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Cacophony Unleashed", "Doubling Season", "Mesa Enchantress",
+                 "Forest", "Plains", "Swamp", "Forest")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main, combat=True)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        g.state.move(ids["Cacophony Unleashed"], Zone.HAND, Zone.GRAVEYARD)
+        for name in ("Doubling Season", "Mesa Enchantress"):
+            g.state.move(ids[name], Zone.HAND, Zone.BATTLEFIELD)
+        g.state.mana_pool = mana("W","B","G","G","G")
+        g.execute(next(a for a in g.legal_actions() if a.instance_id == g.state.commander_id),
+                  pilot=DevelopmentPilot())
+        self.assertIn(ids["Mesa Enchantress"], g.state.permanents)
+        self.assertIn(ids["Cacophony Unleashed"], g.state.zones[Zone.EXILE])
+        copies = [i for i in g.state.cards if g.state.cards[i].is_token
+                  and g.state.definition(i).name == "Cacophony Unleashed"]
+        self.assertEqual(len(copies),2)
+        token, = (i for i in copies if i in g.state.permanents)
+        self.assertEqual(battlefield_characteristics(g)[token].power,6)
+        self.assertIn("Legendary",battlefield_supertypes(g)[token])
+        g.enter_phase(Phase.CLEANUP)
+        g._cleanup_effects()
+        self.assertNotIn("Legendary",battlefield_supertypes(g)[token])
+        self.assertEqual(battlefield_characteristics(g)[token].power,3)
+        self.assertIn("Zombie",g.state.definition(token).subtypes)
+        self.assertFalse(any(e["kind"]=="destroy_batch" for e in g.events))
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -390,4 +452,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],9)
+        self.assertEqual(a["schema_version"],10)

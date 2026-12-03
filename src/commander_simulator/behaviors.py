@@ -87,7 +87,7 @@ TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand",
 
 @dataclass(frozen=True)
 class ActivationSpec:
-    """One authored mana payment plus source cost and graveyard target."""
+    """One authored mana payment with an optional source cost and typed target."""
     mana_cost: str
     effect: str
     tap_source: bool = False
@@ -95,10 +95,11 @@ class ActivationSpec:
 
     def __post_init__(self):
         ManaCost.parse(self.mana_cost)
-        if (self.effect not in {"return_graveyard_hand", "return_enchantment_top"}
-                or type(self.tap_source) is not bool or type(self.exile_source) is not bool
-                or self.tap_source == self.exile_source):
-            raise ValueError("Unsupported graveyard activation")
+        if (type(self.tap_source) is not bool or type(self.exile_source) is not bool
+                or self.effect not in {"return_graveyard_hand", "return_enchantment_top", "animate_land"}
+                or (self.tap_source or self.exile_source if self.effect == "animate_land"
+                    else self.tap_source == self.exile_source)):
+            raise ValueError("Unsupported activation")
 
 
 @dataclass(frozen=True)
@@ -125,7 +126,7 @@ class EffectSpec:
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
-                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters"):
+                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures"):
             raise ValueError("Unsupported effect")
         if (self.effect == "add_named_counters") != (self.counter_name is not None):
             raise ValueError("Named counter effect requires a counter name")
@@ -157,8 +158,12 @@ class TriggerSpec:
     land_search: LandSearchSpec | None = None
     mill_recovery: MillRecoverySpec | None = None
     counter_name: str | None = None
+    modes: tuple[EffectSpec, ...] = ()
+    cast_entry_only: bool = False
 
     def __post_init__(self):
+        if type(self.cast_entry_only) is not bool or (self.cast_entry_only and self.event != "self_enter"):
+            raise ValueError("Cast entry condition requires self-enter")
         if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
                                               self.optional, self.once_each_turn)):
             raise ValueError("Trigger flags must be boolean")
@@ -168,7 +173,16 @@ class TriggerSpec:
             raise ValueError("Unsupported trigger event")
         if self.event in ("self_upkeep", "self_first_main") and (self.subject_type is not None or self.nontoken_only):
             raise ValueError("Phase triggers do not filter a separate event subject")
-        EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery, self.counter_name)
+        if self.effect == "choose_mode":
+            if (not isinstance(self.modes, tuple) or len(self.modes) < 2
+                    or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject"} for e in self.modes)
+                    or self.optional or self.once_each_turn or self.then or self.amount != 1
+                    or any(x is not None for x in (self.token, self.land_search, self.mill_recovery, self.counter_name))):
+                raise ValueError("Unsupported modal trigger")
+        else:
+            if self.modes:
+                raise ValueError("Modes require choose_mode")
+            EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery, self.counter_name)
         if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
             raise ValueError("Invalid compound effect")
         if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
@@ -179,7 +193,9 @@ class TriggerSpec:
         if self.once_each_turn and (not self.optional or self.effect != "copy_subject"):
             raise ValueError("Once-per-turn currently supported only for optional subject copy")
 
-    def effects(self) -> tuple[EffectSpec, ...]:
+    def effects(self, mode_index: int | None = None) -> tuple[EffectSpec, ...]:
+        if self.modes:
+            return self.modes if mode_index is None else (self.modes[mode_index],)
         return (EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery, self.counter_name),) + self.then
 
 @dataclass(frozen=True)
@@ -212,8 +228,12 @@ class Behavior:
     activation: ActivationSpec | None = None
     animation: AnimationSpec | None = None
     pt_count_subtype: str | None = None
+    uncounterable_types: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if (not isinstance(self.uncounterable_types, tuple)
+                or not set(self.uncounterable_types) <= {"Creature", "Enchantment"}):
+            raise ValueError("Unsupported counter protection")
         if self.animation is not None and not isinstance(self.animation, AnimationSpec):
             raise ValueError("Invalid animation specification")
         if self.pt_count_subtype is not None and (not isinstance(self.pt_count_subtype, str)
@@ -239,7 +259,7 @@ class Behavior:
         if type(self.counter_multiplier) is not int or not 1 <= self.counter_multiplier <= 10:
             raise ValueError("Invalid counter multiplier")
         if (not isinstance(self.resolve_effects, tuple)
-                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters", "add_named_counters"}
+                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters", "add_named_counters", "animate_self"}
                        for e in self.resolve_effects)):
             raise ValueError("Only untargeted resolution effects without a permanent source supported")
         if type(self.copyable) is not bool:

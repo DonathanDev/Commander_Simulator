@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v6"
+    name = "development-v7"
 
     def choose(self, game, actions):
         if not actions:
@@ -19,6 +19,17 @@ class DevelopmentPilot:
                 tapped = game.land_would_enter_tapped(action.instance_id)
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
             if action.kind == "activate":
+                if b.activation.effect == "animate_land":
+                    from .game_state import Phase
+                    from .characteristics import battlefield_characteristics
+                    if not game.combat_enabled or game.state.phase != Phase.MAIN1:
+                        return -1
+                    target = action.target_id
+                    if game.state.permanents[target].tapped or target in {a.source_id for a in action.payment.activations}:
+                        return -1
+                    count = sum("Enchantment" in game.state.definition(i).types for i in game.state.permanents)
+                    current = battlefield_characteristics(game).get(target)
+                    return 40 if count >= 3 and (current is None or current.power is not None and current.power < count) else -1
                 # Retrieval is below developing new engines; keep Nyx Weaver
                 # milling until a valuable target is available.
                 target = game.behavior(action.target_id)
@@ -100,6 +111,19 @@ class DevelopmentPilot:
         # both are waiting; other effects retain deterministic relative order.
         priority = {"populate": 0, "gain_life": 1, "draw": 2, "create_token": 3}
         return tuple(i.item_id for i in sorted(pending, key=lambda i: priority.get(i.effect.effect, 2)))
+
+    def choose_trigger_mode(self, game, item, modes):
+        from .characteristics import battlefield_characteristics
+        # Choose at stack placement; a wider board prefers durable counters.
+        if tuple(m.effect for m in modes) == ("create_token", "team_counters_vigilance"):
+            multiplier = 1
+            counter_multiplier = 1
+            for i in game.state.permanents:
+                multiplier *= game.behavior(i).token_multiplier
+                counter_multiplier *= game.behavior(i).counter_multiplier
+            creatures = len(battlefield_characteristics(game))
+            return int(creatures > 0 and creatures * counter_multiplier >= 2 * multiplier)
+        return 0
 
     def choose_populate(self, game, candidates):
         # Prefer a copyable engine over a vanilla creature, then stable ID.
