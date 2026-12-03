@@ -6,7 +6,7 @@ import json
 import random
 from .behaviors import Behavior, TokenSpec, EffectSpec, TARGETED_EFFECTS, BASIC_LAND_TYPES, LandAuraSpec, LandSearchSpec, LandEntrySpec
 from .events import RulesEvent, StackItem
-from .characteristics import battlefield_characteristics
+from .characteristics import battlefield_characteristics, battlefield_types
 from .cards import CardCatalog, CardDefinition, Coverage
 from .deck import Deck
 from .game_state import CardInstance, GameState, Phase, Zone
@@ -83,7 +83,8 @@ class Game:
                         or b.draw_on_self_enter or b.draw_on_cast_type or b.draw_on_enter_type
                         or b.mana_count_type or b.reduce_type or b.triggers or b.token_multiplier != 1
                         or b.anthems or b.counter_multiplier != 1 or b.vigilance or b.lifelink or b.indestructible
-                        or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation):
+                        or b.extra_land_plays or b.all_basic_land_types or b.land_aura or b.activation
+                        or b.animation or b.pt_count_subtype):
                     raise ValueError(f"Unsupported nonpermanent spell behavior: {definition.name}")
         if definitions[deck.commanders[0]].is_land:
             raise ValueError("Land commander unsupported")
@@ -276,13 +277,14 @@ class Game:
         battlefield = s.zones[Zone.BATTLEFIELD]
         sources = []
         stats = battlefield_characteristics(self)
+        effective = battlefield_types(self)
         all_types = self._all_basic_types_active()
         bonuses = self._attached_land_bonuses(all_types)
         for i in battlefield:
             b = self.behavior(i)
             options = b.mana_options
             if b.mana_count_type:
-                count = sum(b.mana_count_type in s.definition(j).types for j in battlefield)
+                count = sum(b.mana_count_type in effective[j] for j in battlefield)
                 options = tuple(mana(*([symbol] * count)) for symbol in b.mana_count_colors) if count else ()
             if s.definition(i).is_land:
                 # Adding a type grants an intrinsic tap ability, without
@@ -298,7 +300,7 @@ class Game:
             if options:
                 sources.append(ManaSource(
                     i, options, tapped=s.permanents[i].tapped,
-                    creature="Creature" in s.definition(i).types,
+                    creature=i in stats,
                     summoning_sick=s.permanents[i].entered_turn == s.turn,
                     haste="haste" in stats[i].keywords if i in stats else b.haste))
         return tuple(sources)
@@ -346,13 +348,14 @@ class Game:
                         if self._aura_target_legal(aura, target, all_types=all_types):
                             colors = tuple(SYMBOLS[:5]) if aura.choose_color else (None,)
                             actions.extend(Action("cast", i, payment, target, color) for color in colors)
+        effective = battlefield_characteristics(self)
         for i in s.zones[Zone.BATTLEFIELD]:
             spec = self.behavior(i).activation
             if spec is None:
                 continue
             if spec.tap_source and (s.permanents[i].tapped or
-                ("Creature" in s.definition(i).types and s.permanents[i].entered_turn == s.turn
-                 and "haste" not in battlefield_characteristics(self)[i].keywords)):
+                (i in effective and s.permanents[i].entered_turn == s.turn
+                 and "haste" not in effective[i].keywords)):
                 continue
             candidates = self._graveyard_candidates(spec.effect)
             if not candidates:
@@ -388,8 +391,9 @@ class Game:
         observers = [(i, abilities) for i, abilities in observers
                      if any(a.event in (event.kind, "self_" + event.kind) for a in abilities)]
         phase_observers = dict(observers) if event.kind in ("upkeep", "first_main") else None
+        effective = battlefield_types(self)
         for subject in event.subjects:
-            types = s.definition(subject).types
+            types = effective.get(subject, s.definition(subject).types)
             if phase_observers is None:
                 matching_observers = observers
             else:
@@ -460,7 +464,8 @@ class Game:
     def _move_to_graveyard_batch(self, victims: tuple[str, ...], reasons: dict[str, str]):
         """Capture dies listeners before any of the simultaneous departures."""
         s = self.state
-        creatures = tuple(i for i in victims if "Creature" in s.definition(i).types)
+        effective = battlefield_types(self)
+        creatures = tuple(i for i in victims if "Creature" in effective[i])
         creature_ids = set(creatures)
         if creatures:
             self._queue_triggers(RulesEvent("dies", creatures), defer=True)
@@ -597,11 +602,37 @@ class Game:
         if not self._resolving:
             self._priority_boundary()
 
+    def add_named_counters(self, instance_id: str, name: str, amount: int = 1):
+        s = self.state
+        if s.outcome:
+            return
+        if (instance_id not in s.permanents or not isinstance(name, str) or not name.strip()
+                or name in ("+1/+1", "-1/-1") or type(amount) is not int or amount < 1):
+            raise ValueError("Invalid named counter placement")
+        for i in s.permanents:
+            factor = self.behavior(i).counter_multiplier
+            if factor != 1:
+                previous = amount
+                amount *= factor
+                self.emit("replacement", event="add_named_counters", source_id=i,
+                          counter_name=name, before=previous, after=amount)
+            if amount > 1_000_000_000:
+                self._cap("counter_cap", limit=1_000_000_000)
+                return
+        counters = s.permanents[instance_id].named_counters
+        if counters.get(name, 0) + amount > 1_000_000_000:
+            self._cap("counter_cap", limit=1_000_000_000)
+            return
+        counters[name] = counters.get(name, 0) + amount
+        self.emit("add_named_counters", instance_id=instance_id, counter_name=name, amount=amount)
+        if not self._resolving:
+            self._priority_boundary()
+
     def mark_damage(self, instance_id: str, amount: int):
         s = self.state
         if s.outcome:
             return
-        if (instance_id not in s.permanents or "Creature" not in s.definition(instance_id).types
+        if (instance_id not in s.permanents or "Creature" not in battlefield_types(self)[instance_id]
                 or type(amount) is not int or amount <= 0):
             raise ValueError("Invalid creature damage")
         s.permanents[instance_id].damage += amount
@@ -759,8 +790,8 @@ class Game:
         return CardDefinition("token-" + digest, spec.name, None, spec.types, (), (),
                               "authored-token-v1", Coverage.SUPPORTED,
                               colors=spec.colors, subtypes=spec.subtypes,
-                              power=str(spec.power) if spec.power is not None else None,
-                              toughness=str(spec.toughness) if spec.toughness is not None else None)
+                              power="*" if spec.pt_count_subtype else str(spec.power) if spec.power is not None else None,
+                              toughness="*" if spec.pt_count_subtype else str(spec.toughness) if spec.toughness is not None else None)
 
     def _create_batch(self, definition: CardDefinition, spec: TokenSpec | None,
                       count: int, source_id: str, *, copied_from: str | None = None):
@@ -794,7 +825,7 @@ class Game:
             self._cap("token_cap", limit=self.token_limit, requested=count)
             return ()
         if spec is not None:
-            self.behaviors.setdefault(definition.card_id, Behavior())
+            self.behaviors.setdefault(definition.card_id, Behavior(pt_count_subtype=spec.pt_count_subtype))
         instances = tuple(CardInstance(f"token-{self._next_token + n:06}", definition,
                                        is_token=True, token_spec=spec)
                           for n in range(count))
@@ -853,7 +884,7 @@ class Game:
                          effect == "return_graveyard_hand" or
                          (effect == "return_creature_enchantment_hand" and
                           bool({"Creature", "Enchantment"} & set(s.definition(i).types))) or
-                         (effect == "return_enchantment_top" and "Enchantment" in s.definition(i).types) or
+                         (effect in ("return_enchantment_top", "return_enchantment_battlefield") and "Enchantment" in s.definition(i).types) or
                          (effect == "exile_enchantment_copy" and "Enchantment" in s.definition(i).types and
                           "Aura" not in s.definition(i).subtypes)))
 
@@ -915,8 +946,9 @@ class Game:
 
     def _populate(self, source: str):
         s = self.state
+        types = battlefield_types(self)
         choices = tuple(i for i in s.zones[Zone.BATTLEFIELD]
-                        if s.cards[i].is_token and "Creature" in s.definition(i).types)
+                        if s.cards[i].is_token and "Creature" in types[i])
         if not choices:
             self.emit("populate", source_id=source, chosen_id=None)
             return
@@ -1033,7 +1065,11 @@ class Game:
         if (i not in self._graveyard_candidates(effect) or s.zone_versions[i] != item.target_version):
             self.emit("ability_fizzled", item_id=item.item_id, target_id=i)
             return
-        if effect == "return_enchantment_top":
+        if effect == "return_enchantment_battlefield":
+            self.move_card(i, Zone.GRAVEYARD, Zone.BATTLEFIELD)
+            if not s.outcome and i in s.permanents:
+                self.emit("return_graveyard_battlefield", source_id=item.source_id, target_id=i)
+        elif effect == "return_enchantment_top":
             self.move_card(i, Zone.GRAVEYARD, Zone.LIBRARY)
             if not s.outcome:
                 s.zones[Zone.LIBRARY].remove(i)
@@ -1128,7 +1164,7 @@ class Game:
                 self.emit("discard", source_id=source, instance_id=i)
                 if s.outcome:
                     break
-        elif effect.effect in ("return_graveyard_hand", "return_creature_enchantment_hand", "return_enchantment_top"):
+        elif effect.effect in ("return_graveyard_hand", "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield"):
             self._return_graveyard(effect.effect, item)
         elif effect.effect == "exile_enchantment_copy":
             self._exile_enchantment_copy(item)
@@ -1136,6 +1172,9 @@ class Game:
             if source in s.permanents and s.zone_versions[source] == item.source_version:
                 self.add_counters(source, plus=effect.amount if effect.effect == "add_plus_counters" else 0,
                                   minus=effect.amount if effect.effect == "add_minus_counters" else 0)
+        elif effect.effect == "add_named_counters":
+            if source in s.permanents and s.zone_versions[source] == item.source_version:
+                self.add_named_counters(source, effect.counter_name, effect.amount)
         elif effect.effect == "copy_subject":
             i = item.subject_id
             if i not in s.permanents or s.zone_versions[i] != item.subject_version:
@@ -1317,7 +1356,7 @@ class Game:
                 "lands_played": s.lands_played, "land_play_limit": self.land_play_limit(),
                 "permanents": len(definitions),
                 "enchantments": sum("Enchantment" in d.types for d in definitions),
-                "creatures": sum("Creature" in d.types for d in definitions),
+                "creatures": sum("Creature" in t for t in battlefield_types(self).values()),
                 "draw_engines": sum(any(any(e.effect == "draw" for e in a.effects()) and a.event != "self_enter"
                                         for a in self.behavior(i).triggered_abilities())
                                     for i in s.zones[Zone.BATTLEFIELD]),
@@ -1398,7 +1437,9 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 8, "checkpoint": "M1-mass-return",
+        effective = battlefield_types(self)
+        stats = battlefield_characteristics(self)
+        return {"schema_version": 9, "checkpoint": "M1-continuous-effects",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,
@@ -1410,6 +1451,10 @@ class Game:
                     for i, c in s.cards.items()},
                 "final_zones": {z.value: list(ids) for z, ids in s.zones.items()},
                 "final_permanents": {i: asdict(p) for i, p in s.permanents.items()},
+                "final_characteristics": {i: {"types": list(t), **(
+                    {"power": stats[i].power, "toughness": stats[i].toughness,
+                     "keywords": sorted(stats[i].keywords)} if i in stats else {})}
+                    for i, t in effective.items()},
                 "action_limit_per_main": action_limit, "outcome": s.outcome,
                 "token_limit": self.token_limit, "stack_limit": self.stack_limit,
                 "combat_enabled": self.combat_enabled,

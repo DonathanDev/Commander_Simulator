@@ -1,7 +1,7 @@
 """Explicit, bounded behavior primitives for curated goldfish fixtures."""
 from dataclasses import dataclass
 from .mana import ManaSource, ManaCost, Vector, SYMBOLS
-from .characteristics import AnthemSpec
+from .characteristics import AnthemSpec, AnimationSpec
 
 @dataclass(frozen=True)
 class TokenSpec:
@@ -11,13 +11,18 @@ class TokenSpec:
     power: int | None = None
     toughness: int | None = None
     subtypes: tuple[str, ...] = ()
+    pt_count_subtype: str | None = None
 
     def __post_init__(self):
         if not self.name.strip() or not self.types or not set(self.types) <= {"Creature", "Artifact", "Enchantment"}:
             raise ValueError("Unsupported token characteristics")
         if any(c not in SYMBOLS[:5] for c in self.colors):
             raise ValueError("Invalid token colors")
-        if "Creature" in self.types:
+        if self.pt_count_subtype is not None:
+            if ("Creature" not in self.types or not isinstance(self.pt_count_subtype, str)
+                    or not self.pt_count_subtype.strip() or self.power is not None or self.toughness is not None):
+                raise ValueError("Dynamic token requires a creature subtype count and no fixed P/T")
+        elif "Creature" in self.types:
             if type(self.power) is not int or type(self.toughness) is not int or self.toughness <= 0:
                 raise ValueError("Only fixed positive-toughness creature tokens supported")
         elif self.power is not None or self.toughness is not None:
@@ -78,7 +83,7 @@ class LandAuraSpec:
             ManaSource("validate-aura", self.bonus_options)
 
 TARGETED_EFFECTS = frozenset({"exile_enchantment_copy", "return_graveyard_hand",
-                              "return_creature_enchantment_hand", "return_enchantment_top"})
+                              "return_creature_enchantment_hand", "return_enchantment_top", "return_enchantment_battlefield"})
 
 @dataclass(frozen=True)
 class ActivationSpec:
@@ -114,13 +119,18 @@ class EffectSpec:
     token: TokenSpec | None = None
     land_search: LandSearchSpec | None = None
     mill_recovery: MillRecoverySpec | None = None
+    counter_name: str | None = None
 
     def __post_init__(self):
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
-                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents"):
+                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters"):
             raise ValueError("Unsupported effect")
+        if (self.effect == "add_named_counters") != (self.counter_name is not None):
+            raise ValueError("Named counter effect requires a counter name")
+        if self.counter_name is not None and (not isinstance(self.counter_name, str) or not self.counter_name.strip()):
+            raise ValueError("Invalid counter name")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
         if (self.effect == "create_token") != (self.token is not None):
@@ -146,6 +156,7 @@ class TriggerSpec:
     once_each_turn: bool = False
     land_search: LandSearchSpec | None = None
     mill_recovery: MillRecoverySpec | None = None
+    counter_name: str | None = None
 
     def __post_init__(self):
         if any(type(x) is not bool for x in (self.other_only, self.nontoken_only,
@@ -157,11 +168,11 @@ class TriggerSpec:
             raise ValueError("Unsupported trigger event")
         if self.event in ("self_upkeep", "self_first_main") and (self.subject_type is not None or self.nontoken_only):
             raise ValueError("Phase triggers do not filter a separate event subject")
-        EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery)
+        EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery, self.counter_name)
         if not isinstance(self.then, tuple) or any(not isinstance(e, EffectSpec) for e in self.then):
             raise ValueError("Invalid compound effect")
         if self.then and (self.effect in TARGETED_EFFECTS | {"copy_subject"}
-                          or any(e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters"} for e in self.then)):
+                          or any(e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters", "add_named_counters"} for e in self.then)):
             raise ValueError("Targeted or subject-copy compound effects not implemented")
         if self.effect == "copy_subject" and self.event not in ("enter", "self_enter"):
             raise ValueError("Subject copy requires entrance event")
@@ -169,7 +180,7 @@ class TriggerSpec:
             raise ValueError("Once-per-turn currently supported only for optional subject copy")
 
     def effects(self) -> tuple[EffectSpec, ...]:
-        return (EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery),) + self.then
+        return (EffectSpec(self.effect, self.amount, self.token, self.land_search, self.mill_recovery, self.counter_name),) + self.then
 
 @dataclass(frozen=True)
 class Behavior:
@@ -199,8 +210,15 @@ class Behavior:
     land_entry: LandEntrySpec | None = None
     cycling_generic: int = 0
     activation: ActivationSpec | None = None
+    animation: AnimationSpec | None = None
+    pt_count_subtype: str | None = None
 
     def __post_init__(self):
+        if self.animation is not None and not isinstance(self.animation, AnimationSpec):
+            raise ValueError("Invalid animation specification")
+        if self.pt_count_subtype is not None and (not isinstance(self.pt_count_subtype, str)
+                or not self.pt_count_subtype.strip()):
+            raise ValueError("Invalid characteristic-defining subtype")
         if self.activation is not None and not isinstance(self.activation, ActivationSpec):
             raise ValueError("Invalid activation specification")
         if self.land_entry is not None and (not isinstance(self.land_entry, LandEntrySpec) or self.enters_tapped):
@@ -221,7 +239,7 @@ class Behavior:
         if type(self.counter_multiplier) is not int or not 1 <= self.counter_multiplier <= 10:
             raise ValueError("Invalid counter multiplier")
         if (not isinstance(self.resolve_effects, tuple)
-                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters"}
+                or any(not isinstance(e, EffectSpec) or e.effect in TARGETED_EFFECTS | {"copy_subject", "add_plus_counters", "add_minus_counters", "add_named_counters"}
                        for e in self.resolve_effects)):
             raise ValueError("Only untargeted resolution effects without a permanent source supported")
         if type(self.copyable) is not bool:

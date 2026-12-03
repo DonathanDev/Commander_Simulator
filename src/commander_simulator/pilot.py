@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v5"
+    name = "development-v6"
 
     def choose(self, game, actions):
         if not actions:
@@ -110,9 +110,14 @@ class DevelopmentPilot:
 
 
     def choose_graveyard_target(self, game, item, candidates):
-        return min(candidates, key=lambda i: (
-            -game.behavior(i).token_multiplier,
-            -len(game.behavior(i).triggered_abilities()), i))
+        def score(i):
+            b = game.behavior(i)
+            unavailable_aura = (item.effect.effect == "return_enchantment_battlefield"
+                                and b.land_aura is not None
+                                and not any(game._aura_target_legal(b.land_aura, j)
+                                            for j in game.state.permanents))
+            return (unavailable_aura, -b.token_multiplier, -len(b.triggered_abilities()), i)
+        return min(candidates, key=score)
 
     def accept_trigger(self, game, item):
         return True

@@ -299,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 55)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 58)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -348,6 +348,35 @@ class ActualSnapshotTests(unittest.TestCase):
         event = next(e for e in g.events if e["kind"] == "mass_return")
         self.assertEqual(len(event["returned_ids"]), 4)
 
+    def test_actual_continuous_effects_and_token_characteristics(self):
+        from commander_simulator.characteristics import battlefield_characteristics
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Starfield of Nyx", "Boon of the Spirit Realm", "Hallowed Haunting",
+                 "Enchantress's Presence", SYTHIS, "Utopia Sprawl", "Forest")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        for name in names[:5] + ("Forest",):
+            g.state.move(ids[name], Zone.HAND, Zone.BATTLEFIELD)
+        g.state.mana_pool = mana("G")
+        action = next(a for a in g.legal_actions() if a.instance_id == ids["Utopia Sprawl"]
+                      and a.chosen_color == "W")
+        g.execute(action, pilot=DevelopmentPilot())
+        stats = battlefield_characteristics(g)
+        self.assertEqual(g.state.permanents[ids["Boon of the Spirit Realm"]].named_counters, {"blessing":1})
+        self.assertEqual(stats[ids["Boon of the Spirit Realm"]].power, 6)
+        self.assertEqual(stats[ids[SYTHIS]].power, 3)
+        self.assertNotIn(ids["Starfield of Nyx"], stats)
+        self.assertNotIn(ids["Utopia Sprawl"], stats)
+        token, = (i for i in g.state.permanents if g.state.cards[i].is_token)
+        self.assertEqual(g.state.definition(token).power, "*")
+        self.assertEqual(stats[token].power, 2)
+        self.assertEqual(g.state.life, 41)
+        self.assertEqual(g.state.extra_draws, 2)
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -361,4 +390,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],8)
+        self.assertEqual(a["schema_version"],9)

@@ -1,15 +1,16 @@
-"""Bounded additive creature characteristics; no changes to copiable values.
+"""Bounded type, ability and power/toughness layers.
 
-Supports fixed P/T, +1/+1 and -1/-1 counters, constant additive anthems,
-and a small set of positive keyword grants. Other layers, dependencies,
-set-P/T effects, ability removal and variable P/T are not modeled.
+Only authored type additions, characteristic-defining subtype counts,
+mana-value base P/T setting, additive anthems and counters are supported.
+Copiable definitions are never mutated. General timestamps, dependencies,
+ability removal, and arbitrary continuous effects remain out of scope.
 """
 from collections import Counter
 from dataclasses import dataclass
 import re
 
 
-KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible")
+KEYWORDS = ("haste", "vigilance", "lifelink", "indestructible", "flying")
 
 
 @dataclass(frozen=True)
@@ -20,8 +21,15 @@ class AnthemSpec:
     subject_subtype: str | None = None
     other_only: bool = False
     keywords: tuple[str, ...] = ()
+    minimum_enchantments: int = 0
+    counter_name: str | None = None
 
     def __post_init__(self):
+        if type(self.minimum_enchantments) is not int or self.minimum_enchantments < 0:
+            raise ValueError("Invalid anthem enchantment threshold")
+        if self.counter_name is not None and (not isinstance(self.counter_name, str)
+                or not self.counter_name.strip() or self.keywords):
+            raise ValueError("Counter-scaled anthem supports additive P/T only")
         if type(self.power) is not int or type(self.toughness) is not int:
             raise ValueError("Anthem adjustments must be integers")
         if not isinstance(self.subject_type, str) or not self.subject_type.strip():
@@ -36,6 +44,16 @@ class AnthemSpec:
             raise ValueError("Unsupported anthem keyword")
         if len(set(self.keywords)) != len(self.keywords):
             raise ValueError("Repeated anthem keyword")
+
+
+@dataclass(frozen=True)
+class AnimationSpec:
+    """Other non-Aura enchantments become creatures with mana-value base P/T."""
+    minimum_enchantments: int = 5
+
+    def __post_init__(self):
+        if type(self.minimum_enchantments) is not int or self.minimum_enchantments < 1:
+            raise ValueError("Invalid animation enchantment threshold")
 
 
 @dataclass(frozen=True)
@@ -58,21 +76,49 @@ def _battlefield(game) -> list[str]:
     return game.state.zones[Zone.BATTLEFIELD]
 
 
-def _anthem_counts(game, battlefield) -> Counter:
-    counts = Counter()
-    for source_id in battlefield:
-        counts.update(game.behavior(source_id).anthems)
-    return counts
+def _enchantment_count(game, battlefield):
+    return sum("Enchantment" in game.state.definition(i).types for i in battlefield)
 
 
-def _anthem_adjustments(definition, own_other, counts):
+def _animation_sources(game, battlefield, count):
+    return frozenset(i for i in battlefield
+                     if (spec := getattr(game.behavior(i), "animation", None)) is not None
+                     and count >= spec.minimum_enchantments)
+
+
+def _animated(definition, instance, sources):
+    return ("Enchantment" in definition.types and "Aura" not in definition.subtypes
+            and bool(len(sources) - (instance in sources)))
+
+
+def battlefield_types(game) -> dict[str, tuple[str, ...]]:
+    """Layer 4: effective types for battlefield objects, not copied values."""
+    battlefield = _battlefield(game)
+    sources = _animation_sources(game, battlefield, _enchantment_count(game, battlefield))
+    return {i: tuple(dict.fromkeys((*d.types, "Creature"))) if _animated(d, i, sources) else d.types
+            for i in battlefield for d in (game.state.definition(i),)}
+
+
+def _source_anthems(game, instance, count):
+    weights = Counter()
+    for anthem in game.behavior(instance).anthems:
+        if count < anthem.minimum_enchantments:
+            continue
+        weight = (getattr(game.state.permanents[instance], "named_counters", {}).get(anthem.counter_name, 0)
+                  if anthem.counter_name else 1)
+        if weight:
+            weights[anthem] += weight
+    return weights
+
+
+def _anthem_adjustments(types, subtypes, own_other, counts):
     """Calculate aggregate bonuses, excluding the subject's own 'other' effects."""
     power = toughness = 0
     keywords = set()
     for anthem, count in counts.items():
-        if anthem.subject_type not in definition.types:
+        if anthem.subject_type not in types:
             continue
-        if anthem.subject_subtype is not None and anthem.subject_subtype not in definition.subtypes:
+        if anthem.subject_subtype is not None and anthem.subject_subtype not in subtypes:
             continue
         if anthem.other_only:
             count -= own_other[anthem]
@@ -84,45 +130,51 @@ def _anthem_adjustments(definition, own_other, counts):
     return power, toughness, frozenset(keywords)
 
 
-def _creature(game, instance_id, counts, cached_adjustments):
-    definition = game.state.definition(instance_id)
-    behavior = game.behavior(instance_id)
-    permanent = game.state.permanents[instance_id]
-    own_other = tuple(anthem for anthem in behavior.anthems if anthem.other_only)
-    # Hundreds or thousands of equal token copies share one calculation.
-    # Counters and intrinsic keywords are applied per instance afterwards.
-    key = (definition.types, definition.subtypes, own_other)
-    if key not in cached_adjustments:
-        cached_adjustments[key] = _anthem_adjustments(
-            definition, Counter(own_other), counts
-        )
-    power_bonus, toughness_bonus, granted_keywords = cached_adjustments[key]
-    base_power = _fixed_pt(definition.power)
-    base_toughness = _fixed_pt(definition.toughness)
-    counters = permanent.plus_counters - permanent.minus_counters
-    intrinsic_keywords = frozenset(k for k in KEYWORDS if getattr(behavior, k))
-    return EffectiveCreature(
-        power=None if base_power is None else base_power + power_bonus + counters,
-        toughness=None if base_toughness is None else base_toughness + toughness_bonus + counters,
-        keywords=intrinsic_keywords | granted_keywords,
-    )
+def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
+    """Layers 4, 6, 7a, 7b and 7c for the authored subset."""
+    battlefield = _battlefield(game)
+    enchantments = _enchantment_count(game, battlefield)
+    animated_sources = _animation_sources(game, battlefield, enchantments)
+    types = battlefield_types(game)
+    source_anthems = {i: _source_anthems(game, i, enchantments) for i in battlefield}
+    counts = Counter()
+    for weights in source_anthems.values():
+        counts.update(weights)
+    subtype_counts = Counter(t for i in battlefield for t in game.state.definition(i).subtypes)
+    cached_adjustments = {}
+    result = {}
+    for i in battlefield:
+        if "Creature" not in types[i]:
+            continue
+        definition = game.state.definition(i)
+        behavior = game.behavior(i)
+        permanent = game.state.permanents[i]
+        own_other = Counter({a: n for a, n in source_anthems[i].items() if a.other_only})
+        key = (types[i], definition.subtypes, frozenset(own_other.items()))
+        if key not in cached_adjustments:
+            cached_adjustments[key] = _anthem_adjustments(types[i], definition.subtypes, own_other, counts)
+        bonus_p, bonus_t, grants = cached_adjustments[key]
+        # Layer 7a: characteristic-defining abilities. Layer 7b:
+        # Starfield overrides even an existing creature's base values.
+        count_subtype = getattr(behavior, "pt_count_subtype", None)
+        base_p = subtype_counts[count_subtype] if count_subtype else _fixed_pt(definition.power)
+        base_t = subtype_counts[count_subtype] if count_subtype else _fixed_pt(definition.toughness)
+        if _animated(definition, i, animated_sources):
+            base_p = base_t = definition.fixed_cost().total if definition.mana_cost is not None else 0
+        # Layer 7c: additive effects and counters. Layer 6 grants currently
+        # only add keywords, so they commute with one another.
+        counters = permanent.plus_counters - permanent.minus_counters
+        intrinsic = frozenset(k for k in KEYWORDS if getattr(behavior, k, False))
+        result[i] = EffectiveCreature(
+            None if base_p is None else base_p + bonus_p + counters,
+            None if base_t is None else base_t + bonus_t + counters,
+            intrinsic | grants)
+    return result
 
 
 def creature_characteristics(game, instance_id: str) -> EffectiveCreature:
     """Return the supported effective values of one battlefield creature."""
-    if instance_id not in game.state.permanents or "Creature" not in game.state.definition(instance_id).types:
+    stats = battlefield_characteristics(game)
+    if instance_id not in stats:
         raise ValueError("Effective creature characteristics require a battlefield creature")
-    counts = _anthem_counts(game, _battlefield(game))
-    return _creature(game, instance_id, counts, {})
-
-
-def battlefield_characteristics(game) -> dict[str, EffectiveCreature]:
-    """Return supported effective values for every creature in battlefield order."""
-    battlefield = _battlefield(game)
-    counts = _anthem_counts(game, battlefield)
-    cached_adjustments = {}
-    return {
-        instance_id: _creature(game, instance_id, counts, cached_adjustments)
-        for instance_id in battlefield
-        if "Creature" in game.state.definition(instance_id).types
-    }
+    return stats[instance_id]

@@ -51,3 +51,7 @@ Six additional actual card handlers support upkeep/first-main triggers, library-
 ## M1 checkpoint K — Aura copying and mass return
 
 Land-Aura copies now make fresh attachment/color choices; unsupported Aura types remain gated. Eerie Ultimatum returns distinct-name permanents simultaneously, with legal noncast Aura attachment choices taken before the batch enters. Replay schema v8 and development pilot v5 support these interactions. See [checkpoint K](docs/DEVELOPMENT.md#m1-checkpoint-k--aura-copying-and-simultaneous-recursion). Historical coverage is 66/100 cards; strict preflight still rejects 34 unsupported slots.
+
+## M1 checkpoint L — continuous effects
+
+Starfield of Nyx, Boon of the Spirit Realm and Hallowed Haunting now support bounded continuous type/P/T layers, named counters and dynamic Spirit tokens. Effective battlefield types are separate from copiable definitions and used by combat, mana eligibility, death/entry triggers and populate. Replay schema v9 reports final effective characteristics. See [checkpoint L](docs/DEVELOPMENT.md#m1-checkpoint-l--continuous-effects-and-dynamic-characteristics). Historical coverage is 69/100 cards; strict preflight rejects the remaining 31. General continuous-effect dependencies and temporary effects remain unsupported.

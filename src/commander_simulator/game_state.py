@@ -43,6 +43,7 @@ class PermanentState:
     attached_to: str | None = None
     attached_to_version: int | None = None
     chosen_color: str | None = None
+    named_counters: dict[str, int] = field(default_factory=dict)
 
 
 def _valid_attachment_fields(target: str | None, version: int | None,
@@ -176,6 +177,10 @@ class GameState:
         if any(type(n) is not int or n < 0 for p in self.permanents.values()
                for n in (p.plus_counters, p.minus_counters, p.damage)):
             raise AssertionError("Invalid counters or damage")
+        if any(not isinstance(p.named_counters, dict) or any(
+                not isinstance(k, str) or not k.strip() or type(v) is not int or v < 0
+                for k, v in p.named_counters.items()) for p in self.permanents.values()):
+            raise AssertionError("Invalid named counters")
         if any(not _valid_attachment_fields(p.attached_to, p.attached_to_version, p.chosen_color)
                for p in self.permanents.values()):
             raise AssertionError("Invalid attachment metadata")

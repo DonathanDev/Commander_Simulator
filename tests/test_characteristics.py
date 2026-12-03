@@ -143,7 +143,7 @@ class CharacteristicTests(unittest.TestCase):
     def test_anthem_validation(self):
         for kwargs in (
             {"power": True}, {"toughness": 1.5}, {"subject_type": ""},
-            {"subject_subtype": ""}, {"other_only": 1}, {"keywords": ("flying",)},
+            {"subject_subtype": ""}, {"other_only": 1}, {"keywords": ("unsupported",)},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 AnthemSpec(**kwargs)

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .behaviors import Behavior, EffectSpec, LandAuraSpec, LandSearchSpec, LandEntrySpec, TokenSpec, TriggerSpec, ActivationSpec, MillRecoverySpec
 from .cards import CardCatalog, Coverage
-from .characteristics import AnthemSpec
+from .characteristics import AnthemSpec, AnimationSpec
 from .knowledge.repository import KnowledgeRepository
 from .mana import mana
 from .scryfall import EvidenceCatalog
@@ -32,6 +32,8 @@ def _aura(*symbols):
 
 PEGASUS = TokenSpec("Pegasus", ("Creature",), ("W",), 2, 2, ("Pegasus",))
 ANGEL = TokenSpec("Angel", ("Creature",), ("W",), 4, 4, ("Angel",))
+SPIRIT_CLERIC = TokenSpec("Spirit Cleric", ("Creature",), ("W",),
+                         subtypes=("Spirit", "Cleric"), pt_count_subtype="Spirit")
 
 def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]:
     """Explicit definitions; commander-color mana is bound to this deck."""
@@ -62,6 +64,17 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Temple of Silence": Behavior(mana_options=_options("WB"), enters_tapped=True,
             triggers=(TriggerSpec("self_enter", "scry"),)),
         "Indatha Triome": Behavior(enters_tapped=True, cycling_generic=3),
+        "Starfield of Nyx": Behavior(animation=AnimationSpec(),
+            triggers=(TriggerSpec("self_upkeep", "return_enchantment_battlefield", optional=True),),
+            copyable=True),
+        "Boon of the Spirit Realm": Behavior(
+            anthems=(AnthemSpec(1, 1, counter_name="blessing"),),
+            triggers=(TriggerSpec("enter", "add_named_counters", "Enchantment", counter_name="blessing"),),
+            copyable=True),
+        "Hallowed Haunting": Behavior(
+            anthems=(AnthemSpec(keywords=("flying", "vigilance"), minimum_enchantments=7),),
+            triggers=(TriggerSpec("cast", "create_token", "Enchantment", token=SPIRIT_CLERIC),),
+            copyable=True),
         "Eerie Ultimatum": Behavior(resolve_effects=(EffectSpec("return_distinct_permanents"),)),
         "Entomb": Behavior(resolve_effects=(EffectSpec("search_graveyard"),)),
         "Nyx Weaver": Behavior(triggers=(TriggerSpec("self_upkeep", "mill", amount=2),),
