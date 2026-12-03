@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v4"
+    name = "development-v5"
 
     def choose(self, game, actions):
         if not actions:
@@ -31,6 +31,23 @@ class DevelopmentPilot:
                 hand_lands = sum(game.state.definition(i).is_land for i in game.state.zones[Zone.HAND])
                 board_lands = sum(game.state.definition(i).is_land for i in game.state.permanents)
                 return 20 if hand_lands >= 2 and board_lands >= 4 else -1
+            if any(e.effect == "return_distinct_permanents" for e in b.resolve_effects):
+                from .game_state import Zone
+                # Hold a seven-mana recursion spell instead of wasting it
+                # on an empty graveyard or a lone basic land.
+                eligible = {}
+                for i in game.state.zones[Zone.GRAVEYARD]:
+                    card = game.state.definition(i)
+                    handler = game.behavior(i)
+                    if game.state.cards[i].is_token or not set(card.types) & {"Land", "Creature", "Enchantment", "Artifact"}:
+                        continue
+                    if handler.land_aura and not any(game._aura_target_legal(handler.land_aura, j)
+                                                     for j in game.state.permanents):
+                        continue
+                    eligible.setdefault(card.name, i)
+                values = [0 if game.state.definition(i).is_land else game.state.definition(i).fixed_cost().total
+                          for i in eligible.values()]
+                return 85 if sum(values) >= 7 or (len(values) >= 3 and sum(values) >= 3) else -1
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
             if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
@@ -137,6 +154,32 @@ class DevelopmentPilot:
             return (d.is_land != need_land, b.token_multiplier > 1,
                     -len(b.triggered_abilities()), i)
         return min(candidates, key=score)
+
+    def choose_aura_attachment(self, game, source, candidates):
+        # Noncast entry chooses without targeting; prefer available mana.
+        return min(candidates, key=lambda i: (
+            game.state.permanents[i].tapped,
+            sum(p.attached_to == i for p in game.state.permanents.values()), i))
+
+    def choose_aura_color(self, game, source, target, proposed):
+        if proposed is not None:
+            return proposed
+        # A freshly entering copy chooses its own color. Hand demand is
+        # visible; do not recompute a full mana-source plan for every token.
+        from .game_state import Zone
+        demand = [0] * 5
+        for i in game.state.zones[Zone.HAND] + game.state.zones[Zone.COMMAND]:
+            d = game.state.definition(i)
+            if not d.is_land:
+                for n, required in enumerate(d.fixed_cost().required[:5]):
+                    demand[n] += required
+        return SYMBOLS[max(range(5), key=lambda n: demand[n])]
+
+    def choose_mass_return(self, game, source, candidates):
+        unique = {}
+        for i in candidates:
+            unique.setdefault(game.state.definition(i).name, i)
+        return tuple(unique.values())
 
     def choose_return_land(self, game, source, candidates):
         # A mandatory bounce may return itself. Prefer other tapped lands,

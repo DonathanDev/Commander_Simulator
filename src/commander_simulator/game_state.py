@@ -91,16 +91,23 @@ class GameState:
     def definition(self, instance_id: str) -> CardDefinition:
         return self.cards[instance_id].definition
 
-    def add_tokens(self, instances: tuple[CardInstance, ...], *, tapped: bool = False) -> None:
+    def add_tokens(self, instances: tuple[CardInstance, ...], *, tapped: bool = False,
+                   attachments: tuple[tuple[str, int, str | None], ...] | None = None) -> None:
         """Place a complete batch before any entrance triggers are discovered."""
         ids = [c.instance_id for c in instances]
         if len(set(ids)) != len(ids) or any(i in self.cards for i in ids) or any(not c.is_token for c in instances):
             raise ValueError("Invalid token batch")
-        for c in instances:
+        if attachments is not None and (len(attachments) != len(instances) or any(
+                not _valid_attachment_fields(*a) or a[0] not in self.permanents
+                or self.zone_versions[a[0]] != a[1] for a in attachments)):
+            raise ValueError("Invalid token attachments")
+        for index, c in enumerate(instances):
             self.cards[c.instance_id] = c
             self.zone_versions[c.instance_id] = 0
             self.zones[Zone.BATTLEFIELD].append(c.instance_id)
-            self.permanents[c.instance_id] = PermanentState(self.turn, tapped)
+            target, version, color = attachments[index] if attachments is not None else (None, None, None)
+            self.permanents[c.instance_id] = PermanentState(
+                self.turn, tapped, attached_to=target, attached_to_version=version, chosen_color=color)
         self.assert_invariants()
 
     def move(self, instance_id: str, source: Zone, destination: Zone,

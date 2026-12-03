@@ -229,6 +229,34 @@ class Game:
         return spec.land_subtype in BASIC_LAND_TYPES and (
             self._all_basic_types_active() if all_types is None else all_types)
 
+    def _noncast_aura_attachment(self, instance: str, spec: LandAuraSpec):
+        """Choose a legal existing land as the Aura enters, without targeting.
+
+        No former attachment or chosen color is inherited by a new object.
+        Call before any members of a simultaneous entry batch move.
+        """
+        s = self.state
+        candidates = tuple(i for i in s.zones[Zone.BATTLEFIELD]
+                           if self._aura_target_legal(spec, i))
+        if not candidates:
+            return None
+        choose = getattr(self._pilot, "choose_aura_attachment", None)
+        target = choose(self, instance, candidates) if choose else candidates[0]
+        if target not in candidates:
+            raise ValueError("Invalid mandatory Aura attachment choice")
+        color = None
+        if spec.choose_color:
+            choose_color = getattr(self._pilot, "choose_aura_color", None)
+            color = choose_color(self, instance, target, None) if choose_color else "G"
+            if color not in SYMBOLS[:5]:
+                raise ValueError("Illegal Aura entry color")
+        return target, s.zone_versions[target], color
+
+    def _record_attachment(self, instance: str, attachment):
+        target, version, color = attachment
+        self.emit("attach", instance_id=instance, target_id=target,
+                  target_version=version, chosen_color=color)
+
     def _attached_land_bonuses(self, all_types: bool) -> dict:
         s = self.state
         bonuses = {}
@@ -530,6 +558,16 @@ class Game:
                 self.emit("token_ceased", instance_id=i)
             if not (reasons or cancel or prior_commander or ceased):
                 break
+        if not s.outcome:
+            flexible = {}
+            for i, p in s.permanents.items():
+                aura = self.behavior(i).land_aura
+                if aura is not None and len(aura.bonus_options) > 1:
+                    flexible.setdefault(p.attached_to, []).append(i)
+            for host, ids in flexible.items():
+                if len(ids) > 12:
+                    self.request_review((host, *ids), "Too many independently selectable Aura mana bonuses for bounded payment planning")
+                    return
 
     def add_counters(self, instance_id: str, *, plus: int = 0, minus: int = 0):
         s = self.state
@@ -700,7 +738,16 @@ class Game:
         tapped = self._entry_tapped(instance, force_tapped=force_tapped)
         if land_play:
             s.lands_played += 1
-        s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped)
+        aura = self.behavior(instance).land_aura
+        attachment = self._noncast_aura_attachment(instance, aura) if aura else None
+        if aura is not None and attachment is None:
+            self.emit("aura_entry_failed", instance_id=instance, source_zone=source.value)
+            return
+        target, version, color = attachment or (None, None, None)
+        s.move(instance, source, Zone.BATTLEFIELD, tapped=tapped,
+               attached_to=target, attached_to_version=version, chosen_color=color)
+        if attachment is not None:
+            self._record_attachment(instance, attachment)
         self.emit("enter", instance_id=instance, name=s.definition(instance).name,
                   tapped=tapped, is_token=False)
         self._queue_triggers(RulesEvent("enter", (instance,)))
@@ -729,6 +776,11 @@ class Game:
         replacements = [(i, self.behavior(i).token_multiplier)
                         for i in s.zones[Zone.BATTLEFIELD]
                         if self.behavior(i).token_multiplier != 1]
+        aura = self.behaviors.get(definition.card_id, Behavior()).land_aura
+        if aura is not None and not any(self._aura_target_legal(aura, i) for i in s.permanents):
+            self.emit("aura_token_not_created", source_id=source_id, copied_from=copied_from,
+                      requested=count)
+            return ()
         requested = count
         for i, factor in replacements:
             before = count
@@ -746,13 +798,17 @@ class Game:
         instances = tuple(CardInstance(f"token-{self._next_token + n:06}", definition,
                                        is_token=True, token_spec=spec)
                           for n in range(count))
+        attachments = (tuple(self._noncast_aura_attachment(copied_from, aura) for _ in range(count))
+                       if aura is not None else None)
         self._next_token += count
         ids = tuple(c.instance_id for c in instances)
         tapped = self.behaviors[definition.card_id].enters_tapped
-        s.add_tokens(instances, tapped=tapped)
+        s.add_tokens(instances, tapped=tapped, attachments=attachments)
         self.emit("create_tokens", source_id=source_id, requested=requested,
                   count=count, instance_ids=list(ids), copied_from=copied_from)
-        for i in ids:
+        for index, i in enumerate(ids):
+            if attachments is not None:
+                self._record_attachment(i, attachments[index])
             self.emit("enter", instance_id=i, name=definition.name, tapped=tapped, is_token=True)
         self._queue_triggers(RulesEvent("enter", ids))
         return ids
@@ -787,7 +843,7 @@ class Game:
         # Commander designation belongs to the original instance, never to
         # its copied definition. Explicitly authored legendary copies use
         # the same simultaneous entrance and legend-rule SBA as other copies.
-        return (not d.is_land and "Aura" not in d.subtypes
+        return (not d.is_land and ("Aura" not in d.subtypes or self.behavior(instance_id).land_aura is not None)
                 and d.layout == "normal" and (card.is_token or self.behavior(instance_id).copyable))
 
     def _graveyard_candidates(self, effect: str) -> tuple[str, ...]:
@@ -815,7 +871,7 @@ class Game:
             return
         if destination == Zone.BATTLEFIELD:
             d = s.definition(instance_id)
-            if (d.layout != "normal" or "Aura" in d.subtypes
+            if (d.layout != "normal" or ("Aura" in d.subtypes and self.behavior(instance_id).land_aura is None)
                     or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}):
                 self.request_review((instance_id,), "Unsupported battlefield entry")
                 return
@@ -903,6 +959,53 @@ class Game:
         self._shuffle_rng.shuffle(s.zones[Zone.LIBRARY])
         self.emit("shuffle", source_id=source, library_order=list(s.zones[Zone.LIBRARY]))
 
+    def _return_distinct_permanents(self, source: str):
+        """Non-targeting, simultaneous return of distinct-name permanents.
+
+        All choices are made on resolution. A returning Aura may attach only
+        to an already present legal land, not another member of this batch.
+        """
+        s = self.state
+        permanent_types = {"Land", "Artifact", "Creature", "Enchantment", "Planeswalker", "Battle"}
+        candidates = tuple(i for i in s.zones[Zone.GRAVEYARD]
+                           if not s.cards[i].is_token and permanent_types.intersection(s.definition(i).types))
+        choose = getattr(self._pilot, "choose_mass_return", None)
+        if choose:
+            selected = tuple(choose(self, source, candidates))
+        else:
+            unique = {}
+            for i in candidates:
+                unique.setdefault(s.definition(i).name, i)
+            selected = tuple(unique.values())
+        if (any(i not in candidates for i in selected)
+                or len({s.definition(i).name for i in selected}) != len(selected)):
+            raise ValueError("Mass return requires distinct permanent names")
+        for i in selected:
+            d = s.definition(i)
+            if (d.layout != "normal" or not set(d.types) <= {"Land", "Artifact", "Creature", "Enchantment"}
+                    or ("Aura" in d.subtypes and self.behavior(i).land_aura is None)):
+                self.request_review((source, i), "Unsupported simultaneous battlefield entry")
+                return
+        entries = []
+        for i in selected:
+            aura = self.behavior(i).land_aura
+            attachment = self._noncast_aura_attachment(i, aura) if aura else None
+            if aura is not None and attachment is None:
+                self.emit("aura_entry_failed", instance_id=i, source_zone="graveyard")
+                continue
+            entries.append((i, self._entry_tapped(i), attachment))
+        self.emit("mass_return", source_id=source, selected_ids=list(selected),
+                  returned_ids=[i for i, _, _ in entries])
+        for i, tapped, attachment in entries:
+            target, version, color = attachment or (None, None, None)
+            s.move(i, Zone.GRAVEYARD, Zone.BATTLEFIELD, tapped=tapped,
+                   attached_to=target, attached_to_version=version, chosen_color=color)
+            if attachment is not None:
+                self._record_attachment(i, attachment)
+            self.emit("enter", instance_id=i, name=s.definition(i).name, tapped=tapped, is_token=False)
+        if entries:
+            self._queue_triggers(RulesEvent("enter", tuple(i for i, _, _ in entries)), defer=True)
+
     def _pay_mana(self, payment: Payment, source: str):
         s = self.state
         for activation in payment.activations:
@@ -948,6 +1051,8 @@ class Game:
                 self.draw(extra=True, source=source)
                 if s.outcome:
                     break
+        elif effect.effect == "return_distinct_permanents":
+            self._return_distinct_permanents(source)
         elif effect.effect == "search_land":
             self._search_land(effect.land_search, effect.amount, source)
         elif effect.effect == "scry":
@@ -1293,7 +1398,7 @@ class Game:
         if not s.outcome:
             s.outcome = "horizon"
         self.emit("finished", outcome=s.outcome)
-        return {"schema_version": 7, "checkpoint": "M1-graveyard",
+        return {"schema_version": 8, "checkpoint": "M1-mass-return",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

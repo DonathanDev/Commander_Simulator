@@ -28,7 +28,7 @@ def _search(*subtypes, basic=False, tapped=False):
         land_search=LandSearchSpec(basic_only=basic, subtypes=subtypes, enters_tapped=tapped)),))
 
 def _aura(*symbols):
-    return Behavior(land_aura=LandAuraSpec(bonus_options=(mana(*symbols),)))
+    return Behavior(land_aura=LandAuraSpec(bonus_options=(mana(*symbols),)), copyable=True)
 
 PEGASUS = TokenSpec("Pegasus", ("Creature",), ("W",), 2, 2, ("Pegasus",))
 ANGEL = TokenSpec("Angel", ("Creature",), ("W",), 4, 4, ("Angel",))
@@ -62,6 +62,7 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Temple of Silence": Behavior(mana_options=_options("WB"), enters_tapped=True,
             triggers=(TriggerSpec("self_enter", "scry"),)),
         "Indatha Triome": Behavior(enters_tapped=True, cycling_generic=3),
+        "Eerie Ultimatum": Behavior(resolve_effects=(EffectSpec("return_distinct_permanents"),)),
         "Entomb": Behavior(resolve_effects=(EffectSpec("search_graveyard"),)),
         "Nyx Weaver": Behavior(triggers=(TriggerSpec("self_upkeep", "mill", amount=2),),
             activation=ActivationSpec("{1}{B}{G}", "return_graveyard_hand", exile_source=True), copyable=True),
@@ -81,8 +82,8 @@ def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]
         "Rampant Growth": _search(basic=True, tapped=True),
         "Wild Growth": _aura("G"),
         "Overgrowth": _aura("G", "G"),
-        "Fertile Ground": Behavior(land_aura=LandAuraSpec(bonus_options=_options("WUBRG"))),
-        "Utopia Sprawl": Behavior(land_aura=LandAuraSpec(land_subtype="Forest", choose_color=True)),
+        "Fertile Ground": Behavior(land_aura=LandAuraSpec(bonus_options=_options("WUBRG")), copyable=True),
+        "Utopia Sprawl": Behavior(land_aura=LandAuraSpec(land_subtype="Forest", choose_color=True), copyable=True),
         "Dryad of the Ilysian Grove": Behavior(extra_land_plays=1, all_basic_land_types=True, copyable=True),
         "Sanctum Weaver": Behavior(mana_count_type="Enchantment", mana_count_colors=tuple("WUBRG"), copyable=True),
         "Herald of the Pantheon": Behavior(reduce_type="Enchantment", reduce_generic=1,

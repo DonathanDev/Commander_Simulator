@@ -119,7 +119,7 @@ class EffectSpec:
         if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
-                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top"):
+                               "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents"):
             raise ValueError("Unsupported effect")
         if type(self.amount) is not int or not 1 <= self.amount <= 10:
             raise ValueError("Invalid effect amount")
@@ -129,7 +129,7 @@ class EffectSpec:
             raise ValueError("Land search effect requires a search specification")
         if (self.effect == "mill_recover") != isinstance(self.mill_recovery, MillRecoverySpec) or (self.effect != "mill_recover" and self.mill_recovery is not None):
             raise ValueError("Mill recovery requires a payment specification")
-        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject", "scry", "return_land_hand", "search_graveyard"} and self.amount != 1:
+        if self.effect in TARGETED_EFFECTS | {"populate", "copy_subject", "scry", "return_land_hand", "search_graveyard", "return_distinct_permanents"} and self.amount != 1:
             raise ValueError("Single-object effect requires amount 1")
 
 @dataclass(frozen=True)
@@ -213,8 +213,6 @@ class Behavior:
             raise ValueError("Invalid all-basic-land-types flag")
         if self.land_aura is not None and not isinstance(self.land_aura, LandAuraSpec):
             raise ValueError("Invalid land Aura specification")
-        if self.land_aura is not None and self.copyable:
-            raise ValueError("Aura copying is not supported")
         if any(type(x) is not bool for x in (self.haste, self.vigilance, self.lifelink,
                                               self.indestructible)):
             raise ValueError("Invalid keyword flag")

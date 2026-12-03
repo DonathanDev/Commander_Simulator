@@ -271,16 +271,18 @@ class CuratedTests(unittest.TestCase):
         self.assertEqual(d.colors,("B",))
         self.assertIn(target,g.state.zones[Zone.EXILE])
 
-    def test_aura_copy_remains_review_gated(self):
+    def test_ondu_aura_copy_is_attached_and_chooses_color(self):
         g=self.game(("Ondu Spiritdancer","Utopia Sprawl","Forest"))
         self.put(g,"Ondu Spiritdancer")
         self.put(g,"Forest")
         spell=self.hand(g,"Utopia Sprawl")
         action=next(a for a in g.legal_actions() if a.instance_id==spell and a.chosen_color=="W")
         g.execute(action,pilot=DevelopmentPilot())
-        self.assertEqual(g.state.outcome,"review_required")
-        review=next(e["evidence"] for e in g.events if e["kind"]=="review_required")
-        self.assertEqual(set(review["names"]),{"Ondu Spiritdancer","Utopia Sprawl"})
+        self.assertIsNone(g.state.outcome)
+        token, = (i for i in g.state.permanents if g.state.cards[i].is_token)
+        self.assertEqual(g.state.permanents[token].attached_to,g.state.permanents[spell].attached_to)
+        self.assertEqual(g.state.permanents[spell].chosen_color,"W")
+        self.assertIn(g.state.permanents[token].chosen_color,"WUBRG")
 
     def test_unsupported_preflight_keeps_evidence(self):
         c = self.catalog(("Forest", "Unimplemented Fixture"))
@@ -297,7 +299,7 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 54)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 55)
         self.assertEqual(len(c.audit), 92)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
@@ -322,6 +324,30 @@ class ActualSnapshotTests(unittest.TestCase):
                 self.assertNotEqual({i["name"] for i in event["evidence"]["cards"]},
                                     {COMMANDER, "Ondu Spiritdancer"})
 
+    def test_actual_eerie_ultimatum_with_aura_and_entrance_trigger(self):
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        names = ("Eerie Ultimatum", "Utopia Sprawl", "Forest", "Plains",
+                 "Eidolon of Blossoms", "Sythis, Harvest's Hand", "Swamp")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main)
+        g.state.turn = 6
+        g.enter_phase(Phase.MAIN1)
+        ids = dict(zip(names, g.state.zones[Zone.HAND]))
+        g.state.move(ids["Forest"], Zone.HAND, Zone.BATTLEFIELD)
+        for name in ("Utopia Sprawl", "Plains", "Eidolon of Blossoms", "Sythis, Harvest's Hand"):
+            g.state.move(ids[name], Zone.HAND, Zone.GRAVEYARD)
+        g.state.mana_pool = mana("W", "W", "B", "B", "B", "G", "G")
+        action = next(a for a in g.legal_actions() if a.instance_id == ids["Eerie Ultimatum"])
+        g.execute(action, pilot=DevelopmentPilot())
+        self.assertIsNone(g.state.outcome)
+        self.assertEqual(g.state.extra_draws, 3)
+        self.assertEqual(g.state.permanents[ids["Utopia Sprawl"]].attached_to, ids["Forest"])
+        self.assertEqual(g.state.spells_cast, 1)
+        self.assertEqual(g.state.life, 40)
+        event = next(e for e in g.events if e["kind"] == "mass_return")
+        self.assertEqual(len(event["returned_ids"]), 4)
+
     def test_actual_advanced_lands_coverage_and_replay(self):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
@@ -335,4 +361,4 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],7)
+        self.assertEqual(a["schema_version"],8)

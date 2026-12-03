@@ -348,7 +348,7 @@ class LandRampTests(unittest.TestCase):
         self.assertEqual(self.source(g, land).options, (mana("G"),))
         self.assertTrue(any(e["kind"] == "aura_fizzled" for e in g.events))
 
-    def test_aura_not_directly_copyable_and_requires_targeted_entry(self):
+    def test_aura_copy_requires_opt_in_but_noncast_entry_is_supported(self):
         for copy in (True, False):
             with self.subTest(copy=copy):
                 g = self.game(
@@ -361,11 +361,13 @@ class LandRampTests(unittest.TestCase):
                     aura = self.cast(g, "Garden Ornament 0", target=host)
                     self.assertEqual(g.create_copies(aura, 1, aura), ())
                     self.assertFalse(any(g.state.cards[i].is_token for i in g.state.permanents))
+                    self.assertEqual(g.state.outcome, "review_required")
                 else:
                     aura = self.card(g, "Garden Ornament 0")
                     g.move_card(aura, Zone.HAND, Zone.BATTLEFIELD)
-                    self.assertIn(aura, g.state.zones[Zone.HAND])
-                self.assertEqual(g.state.outcome, "review_required")
+                    self.assertIn(aura, g.state.zones[Zone.BATTLEFIELD])
+                    self.assertEqual(g.state.permanents[aura].attached_to, host)
+                    self.assertIsNone(g.state.outcome)
 
     def test_extra_land_plays_stack_and_removing_grant_does_not_rewind(self):
         g = self.game(
@@ -450,7 +452,6 @@ class LandRampTests(unittest.TestCase):
             lambda: Behavior(extra_land_plays=-1),
             lambda: Behavior(extra_land_plays=True),
             lambda: Behavior(all_basic_land_types=1),
-            lambda: Behavior(land_aura=LandAuraSpec(choose_color=True), copyable=True),
         )
         for index, construct in enumerate(cases):
             with self.subTest(index=index), self.assertRaises(ValueError):

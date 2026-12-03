@@ -47,3 +47,7 @@ The first handwritten handler pass supports 37 named cards in the four-player so
 ## M1 checkpoint J — graveyard and recursion
 
 Six additional actual card handlers support upkeep/first-main triggers, library-to-graveyard tutoring, conditional mill recovery, targeted graveyard recursion, activated abilities and enchantment departure triggers. Explicitly supported legendary copies now obey the legend rule without inheriting commander designation. Replay schema v7 and development pilot v4 add the related events and choices. See [checkpoint J](docs/DEVELOPMENT.md#m1-checkpoint-j--graveyard-phase-triggers-and-targeted-recursion). Historical coverage is 65/100 physical cards (33/35 land slots); full-deck preflight still rejects uncovered behavior. Aura copies, mass return and general priority remain gated.
+
+## M1 checkpoint K — Aura copying and mass return
+
+Land-Aura copies now make fresh attachment/color choices; unsupported Aura types remain gated. Eerie Ultimatum returns distinct-name permanents simultaneously, with legal noncast Aura attachment choices taken before the batch enters. Replay schema v8 and development pilot v5 support these interactions. See [checkpoint K](docs/DEVELOPMENT.md#m1-checkpoint-k--aura-copying-and-simultaneous-recursion). Historical coverage is 66/100 cards; strict preflight still rejects 34 unsupported slots.
