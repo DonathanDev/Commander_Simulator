@@ -2113,7 +2113,7 @@ class Game:
         subtypes = battlefield_subtypes(self)
         supertypes = battlefield_supertypes(self)
         keywords = battlefield_keywords(self, stats=stats)
-        return {"schema_version": 15, "checkpoint": "M1-reanimation",
+        return {"schema_version": 16, "checkpoint": "M1-paid-mana",
                 "seed": self.seed, "deck_digest": self.deck_digest,
                 "card_data_digest": self.card_data_digest,
                 "pilot": pilot.name, "turn_limit": turns,

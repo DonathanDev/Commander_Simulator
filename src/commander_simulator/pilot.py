@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v12"
+    name = "development-v13"
 
     def choose(self, game, actions):
         if not actions:
@@ -218,6 +218,25 @@ class DevelopmentPilot:
             for n in range(5):
                 supply[n] += max(option[n] for option in (*source.options, *source.paid_options))
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
+
+    def choose_composer_placement(self, game, source, candidates):
+        # Placement is optional and ignores casting costs. Do not replace
+        # an established legendary engine merely because it is expensive.
+        state = game.state
+        names = {state.definition(i).name for i in state.permanents}
+        eligible = tuple(i for i in candidates
+                         if "Legendary" not in state.definition(i).supertypes
+                         or state.definition(i).name not in names)
+        if not eligible:
+            return None
+        land_count = sum(state.definition(i).is_land for i in state.permanents)
+        def rank(i):
+            d = state.definition(i)
+            b = game.behavior(i)
+            prefer_land = land_count < 4
+            return (d.is_land != prefer_land, -len(b.triggered_abilities()),
+                    -b.token_multiplier, -d.mana_value, d.name, i)
+        return min(eligible, key=rank)
 
     def choose_tutor_enchantment(self, game, source, candidates):
         def rank(i):

@@ -574,7 +574,7 @@ class ActualSnapshotTests(unittest.TestCase):
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],15)
+        self.assertEqual(a["schema_version"],16)
 
     def test_actual_protection_hybrid_equipment_and_tutor(self):
         from commander_simulator.characteristics import battlefield_keywords
