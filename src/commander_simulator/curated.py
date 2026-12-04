@@ -42,6 +42,8 @@ AVACYN = TokenSpec("Avacyn", ("Creature",), ("W",), 8, 8, ("Angel",),
 def reviewed_behaviors(commander_colors: tuple[str, ...]) -> dict[str, Behavior]:
     """Explicit definitions; commander-color mana is bound to this deck."""
     result = {
+        "Sungrass Prairie": Behavior(paid_mana_options=(mana("G", "W"),)),
+        "Composer of Spring": Behavior(triggers=(TriggerSpec("enter", "composer_place", "Enchantment"),)),
         "Forest": Behavior(), "Plains": Behavior(), "Swamp": Behavior(),
         "Island": Behavior(), "Mountain": Behavior(),
         "Bountiful Promenade": Behavior(mana_options=_options("GW")),

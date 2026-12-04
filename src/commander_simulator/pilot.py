@@ -4,7 +4,7 @@ from .mana import SYMBOLS, mana
 
 
 class DevelopmentPilot:
-    name = "development-v12"
+    name = "development-v13"
 
     def choose(self, game, actions):
         if not actions:
@@ -17,6 +17,14 @@ class DevelopmentPilot:
                 if bounce and not any(game.state.definition(i).is_land for i in game.state.permanents):
                     return 5
                 tapped = game.land_would_enter_tapped(action.instance_id)
+                if (b.paid_mana_options and not b.mana_options
+                        and not set(d.subtypes) & set(BASIC_LAND_TYPES)
+                        and not game._all_basic_types_active()
+                        and not any(game.state.mana_pool)
+                        and not any(s.available and s.options for s in game.sources())):
+                    # A filter without a free ability cannot seed itself.
+                    # Prefer a working land drop, but still develop it if alone.
+                    return 65
                 return 90 if tapped else 99 if b.land_entry and b.land_entry.pay_life else 100
             if action.kind == "activate":
                 spec = game.activation_spec(action.instance_id)
@@ -100,7 +108,7 @@ class DevelopmentPilot:
                 return 85 if sum(values) >= 7 or (len(values) >= 3 and sum(values) >= 3) else -1
             if any(any(e.effect == "draw" for e in t.effects()) and t.event != "self_enter" for t in b.triggered_abilities()):
                 return 80
-            if (b.mana_options or b.mana_count_type or b.reduce_type or b.land_aura
+            if (b.mana_options or b.paid_mana_options or b.mana_count_type or b.reduce_type or b.land_aura
                     or b.extra_land_plays or b.all_basic_land_types or b.land_mana_echo or b.play_lands_from_top
                     or any(e.effect == "search_land" for e in b.resolve_effects)
                     or any(e.effect == "search_land" for t in b.triggered_abilities() for e in t.effects())):
@@ -216,8 +224,27 @@ class DevelopmentPilot:
         supply = [0] * 5
         for source in game.sources():
             for n in range(5):
-                supply[n] += max(option[n] for option in source.options)
+                supply[n] += max(option[n] for option in (*source.options, *source.paid_options))
         return tuple(d / (1 + v) for d, v in zip(demand, supply))
+
+    def choose_composer_placement(self, game, source, candidates):
+        # Placement is optional and ignores casting costs. Do not replace
+        # an established legendary engine merely because it is expensive.
+        state = game.state
+        names = {state.definition(i).name for i in state.permanents}
+        eligible = tuple(i for i in candidates
+                         if "Legendary" not in state.definition(i).supertypes
+                         or state.definition(i).name not in names)
+        if not eligible:
+            return None
+        land_count = sum(state.definition(i).is_land for i in state.permanents)
+        def rank(i):
+            d = state.definition(i)
+            b = game.behavior(i)
+            prefer_land = land_count < 4
+            return (d.is_land != prefer_land, -len(b.triggered_abilities()),
+                    -b.token_multiplier, -d.mana_value, d.name, i)
+        return min(eligible, key=rank)
 
     def choose_tutor_enchantment(self, game, source, candidates):
         def rank(i):

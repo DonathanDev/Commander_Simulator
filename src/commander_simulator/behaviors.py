@@ -138,7 +138,7 @@ class EffectSpec:
     counter_name: str | None = None
 
     def __post_init__(self):
-        if self.effect not in ("draw", "gain_life", "create_token", "populate", "mill",
+        if self.effect not in ("composer_place", "draw", "gain_life", "create_token", "populate", "mill",
                                "discard", "return_graveyard_hand", "exile_enchantment_copy",
                                "copy_subject", "add_plus_counters", "add_minus_counters", "search_land", "scry", "return_land_hand", "search_graveyard",
                                "mill_recover", "return_creature_enchantment_hand", "return_enchantment_top", "return_distinct_permanents", "return_enchantment_battlefield", "add_named_counters", "team_counters_vigilance", "animate_self", "destroy_nonenchantment_creatures", "copy_distinct_tokens", "team_deathtouch",
@@ -220,6 +220,7 @@ class TriggerSpec:
 @dataclass(frozen=True)
 class Behavior:
     mana_options: tuple[Vector, ...] = ()
+    paid_mana_options: tuple[Vector, ...] = ()
     enters_tapped: bool = False
     haste: bool = False
     draw_on_cast_type: str | None = None
@@ -331,14 +332,14 @@ class Behavior:
             raise ValueError("Count-based mana requires both type and color choices")
         if any(len(c) != 1 or c not in SYMBOLS for c in self.mana_count_colors):
             raise ValueError("Invalid count-based mana symbol")
-        if self.mana_options and self.mana_count_type:
+        if (self.mana_options or self.paid_mana_options) and self.mana_count_type:
             raise ValueError("Use either fixed or count-based mana for a source")
         if type(self.reduce_generic) is not int or not 0 <= self.reduce_generic <= 10:
             raise ValueError("Invalid generic reducer")
         if bool(self.reduce_type) != bool(self.reduce_generic):
             raise ValueError("Reduction needs both a spell type and positive amount")
-        if self.mana_options:
-            ManaSource("validate", self.mana_options)
+        if self.mana_options or self.paid_mana_options:
+            ManaSource("validate", self.mana_options, paid_options=self.paid_mana_options)
         if any(type(n) is not int or not 0 <= n <= 10
                for n in (self.draw_on_resolve, self.draw_on_self_enter)):
             raise ValueError("Draw primitives require 0–10 cards")

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from commander_simulator.cards import Coverage
-from commander_simulator.curated import (RULEBOOK_SHA256, build_curated, reviewed_behaviors,
+from commander_simulator.curated import (MANIFEST, RULEBOOK_SHA256, build_curated, reviewed_behaviors,
                                           evidence_digest)
 from commander_simulator.deck import Deck, parse_deck
 from commander_simulator.engine import Game, UnsupportedCardError
@@ -299,8 +299,11 @@ class ActualSnapshotTests(unittest.TestCase):
         repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
         deck = parse_deck(Path("examples/anikthea-canonical.txt").read_text())
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
-        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 78)
+        self.assertEqual(sum(v == "supported" for v in c.audit.values()), 80)
         self.assertEqual(len(c.audit), 92)
+        main_and_commander = deck.main + deck.commanders
+        self.assertEqual(sum(c.audit[n] == "supported" for n in main_and_commander), 91)
+        self.assertEqual(sum(c.audit[n] == "supported" for n in set(main_and_commander)), 79)
         with self.assertRaises(UnsupportedCardError):
             Game(deck, c.catalog, c.behaviors, 42)
 
@@ -567,14 +570,14 @@ class ActualSnapshotTests(unittest.TestCase):
         c = build_curated(repo, deck.main + deck.candidates, deck.commanders[0])
         lands = [n for n in deck.main if c.catalog.resolve(n).is_land]
         self.assertEqual(len(lands),35)
-        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),33)
+        self.assertEqual(sum(c.audit[n] == "supported" for n in lands),34)
         deck = parse_deck(Path("examples/anikthea-advanced-land-smoke.txt").read_text())
         c = build_curated(repo, deck.main, deck.commanders[0])
         self.assertTrue(all(v == "supported" for v in c.audit.values()))
         a = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         b = Game(deck,c.catalog,c.behaviors,7,combat=True).run(DevelopmentPilot(),8)
         self.assertEqual(a,b)
-        self.assertEqual(a["schema_version"],15)
+        self.assertEqual(a["schema_version"],16)
 
     def test_actual_protection_hybrid_equipment_and_tutor(self):
         from commander_simulator.characteristics import battlefield_keywords
@@ -683,3 +686,43 @@ class ActualSnapshotTests(unittest.TestCase):
         g.resolve_stack()
         self.assertFalse(g.opponent_entry_tapped(("Creature",)))
         self.assertEqual(g.opponent_attack_tax(),6+3*8)
+
+    def test_actual_prairie_and_composer(self):
+        repo = KnowledgeRepository(Path(os.environ["MTG_KNOWLEDGE_DB"]))
+        self.assertEqual(repo.source_revision,
+                         "ea98ec5efbbdba2f54f858bff4c2de68ccad82cef5e5a6c7a14681fedeceebc8")
+        self.assertTrue(any(v["dataset"] == "comprehensive_rules" and
+                            v["sha256"] == RULEBOOK_SHA256 for v in repo.versions))
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))["cards"]
+        for name in ("Sungrass Prairie", "Composer of Spring"):
+            card = repo.card(name)
+            self.assertIsNotNone(card)
+            self.assertEqual(evidence_digest(card), manifest[name], name)
+        prairie_record = repo.card("Sungrass Prairie")
+        self.assertEqual(prairie_record["oracle_text"].strip(), "{1}, {T}: Add {G}{W}.")
+        composer_record = repo.card("Composer of Spring")
+        self.assertIn("six or more enchantments", composer_record["oracle_text"])
+        self.assertIn("creature or land card", composer_record["oracle_text"])
+        names = ("Sungrass Prairie", "Composer of Spring", "Forest", "Wild Growth",
+                 "Sythis, Harvest's Hand", "Plains", "Swamp")
+        main = names + ("Forest",) * 92
+        c = build_curated(repo, main, COMMANDER)
+        self.assertTrue(all(v == "supported" for v in c.audit.values()), c.audit)
+        g = Game(Deck(main, (COMMANDER,), ()), c.catalog, c.behaviors, 42, fixed_order=main)
+        g.state.turn = 4
+        g.enter_phase(Phase.MAIN1)
+        prairie, composer, forest, aura, sythis, plains, swamp = g.state.zones[Zone.HAND]
+        g.state.move(prairie, Zone.HAND, Zone.BATTLEFIELD)
+        src = next(s for s in g.sources() if s.source_id == prairie)
+        self.assertEqual(src.options, ())
+        self.assertEqual(src.paid_options, (mana("G","W"),))
+        self.assertFalse(any(a.kind=="cast" and a.instance_id==sythis for a in g.legal_actions()))
+        g.state.move(forest, Zone.HAND, Zone.BATTLEFIELD)
+        g.execute(next(a for a in g.legal_actions() if a.kind=="cast" and a.instance_id==sythis))
+        self.assertIn(sythis, g.state.permanents)
+        g.state.move(composer, Zone.HAND, Zone.BATTLEFIELD)
+        g.state.mana_pool = mana("G")
+        g.execute(next(a for a in g.legal_actions() if a.kind=="cast" and a.instance_id==aura))
+        self.assertIn(plains, g.state.permanents)
+        self.assertTrue(g.state.permanents[plains].tapped)
+        self.assertEqual(g.state.lands_played, 0)
